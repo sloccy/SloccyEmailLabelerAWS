@@ -19,6 +19,15 @@ func newTestStore(t *testing.T) *db.FakeStore {
 	return db.NewFake()
 }
 
+// writeJSON replies to a fake Gmail request with v. t.Error, not Fatal: handlers run
+// outside the test goroutine.
+func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
+	t.Helper()
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Errorf("encode response: %v", err)
+	}
+}
+
 // gmailServer sets up a fake Gmail API server and returns a gmail.Client backed by it.
 func gmailServer(t *testing.T, mux *http.ServeMux) *gmailpkg.Client {
 	t.Helper()
@@ -45,7 +54,7 @@ func TestCleanup_NoRules(t *testing.T) {
 	})
 	// Paginate handler: return empty results.
 	mux.HandleFunc("/messages", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}, "nextPageToken": ""})
+		writeJSON(t, w, map[string]any{"messages": []any{}, "nextPageToken": ""})
 	})
 
 	svc := gmailServer(t, mux)
@@ -78,11 +87,11 @@ func TestCleanup_LabelRule_TrashesOldMessages(t *testing.T) {
 	mux.HandleFunc("/messages", func(w http.ResponseWriter, _ *http.Request) {
 		// Return 2 old message IDs on first call; empty on subsequent calls.
 		if trashCalled.Load() == 0 {
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			writeJSON(t, w, map[string]any{
 				"messages": []map[string]string{{"id": "old1"}, {"id": "old2"}},
 			})
 		} else {
-			_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}})
+			writeJSON(t, w, map[string]any{"messages": []any{}})
 		}
 	})
 	mux.HandleFunc("/messages/batchModify", func(w http.ResponseWriter, _ *http.Request) {
@@ -121,7 +130,7 @@ func TestCleanup_ExemptLabel_Skipped(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/messages", func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("/messages should not be called for exempt label — cleanup should skip it")
-		_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}})
+		writeJSON(t, w, map[string]any{"messages": []any{}})
 	})
 	mux.HandleFunc("/messages/batchModify", func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("batchModify should not be called for exempt label")
@@ -153,11 +162,11 @@ func TestCleanup_GlobalRetention(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/messages", func(w http.ResponseWriter, _ *http.Request) {
 		if trashCalled.Load() == 0 {
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			writeJSON(t, w, map[string]any{
 				"messages": []map[string]string{{"id": "global1"}},
 			})
 		} else {
-			_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}})
+			writeJSON(t, w, map[string]any{"messages": []any{}})
 		}
 	})
 	mux.HandleFunc("/messages/batchModify", func(w http.ResponseWriter, _ *http.Request) {
@@ -217,7 +226,7 @@ func TestCleanupPropagatesGlobalRetentionLookupFailure(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/messages", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}})
+		writeJSON(t, w, map[string]any{"messages": []any{}})
 	})
 	svc := gmailServer(t, mux)
 
@@ -238,7 +247,7 @@ func TestCleanupTreatsMissingGlobalRuleAsSuccess(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/messages", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"messages": []any{}})
+		writeJSON(t, w, map[string]any{"messages": []any{}})
 	})
 	svc := gmailServer(t, mux)
 

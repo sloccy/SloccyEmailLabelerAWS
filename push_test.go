@@ -50,9 +50,11 @@ func newTestSigning(t *testing.T) (certsURL string, mint func(tokenClaims) strin
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+		if err := json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
 			Key: &key.PublicKey, KeyID: "test-key", Algorithm: "RS256", Use: "sig",
-		}}})
+		}}}); err != nil {
+			t.Errorf("encode key set: %v", err)
+		}
 	}))
 	t.Cleanup(srv.Close)
 

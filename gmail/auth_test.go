@@ -79,12 +79,15 @@ func TestLoadConfigCredentialSources(t *testing.T) {
 func TestTokenFromJSON(t *testing.T) {
 	t.Run("valid token", func(t *testing.T) {
 		expiry := time.Now().Add(time.Hour).Truncate(time.Second)
-		raw, _ := json.Marshal(map[string]any{
+		raw, err := json.Marshal(map[string]any{
 			"access_token":  "tok123",
 			"refresh_token": "ref456",
 			"token_type":    "Bearer",
 			"expiry":        expiry,
 		})
+		if err != nil {
+			t.Fatalf("marshal token: %v", err)
+		}
 		tok, err := TokenFromJSON(string(raw))
 		if err != nil {
 			t.Fatalf("TokenFromJSON: %v", err)
