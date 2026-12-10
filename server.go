@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -31,6 +32,7 @@ import (
 	"github.com/sloccy/ollamail-aws/gmail"
 	"github.com/sloccy/ollamail-aws/llm"
 	"github.com/sloccy/ollamail-aws/processor"
+	"github.com/sloccy/ollamail-aws/retention"
 )
 
 //go:embed static
@@ -553,12 +555,11 @@ func (s *server) handleCreatePrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pre-create label in background for all matching accounts. WithoutCancel keeps the
-	// request's values while dropping its cancellation, so the work survives the response
-	// without silently inheriting a context that is about to be cancelled.
-	go s.ensureLabelForAccounts(context.WithoutCancel(r.Context()), f.LabelName, f.AccountID)
-
-	s.renderPromptsList(w, ctx, "", "Rule saved")
+	toast := "Rule saved"
+	if !s.ensureLabelForAccounts(ctx, f.LabelName, f.AccountID) {
+		toast = "Rule saved, but " + labelPendingMsg
+	}
+	s.renderPromptsList(w, ctx, "", toast)
 }
 
 func (s *server) handleUpdatePrompt(w http.ResponseWriter, r *http.Request) {
@@ -584,9 +585,11 @@ func (s *server) handleUpdatePrompt(w http.ResponseWriter, r *http.Request) {
 		ID:             id,
 	})
 
-	go s.ensureLabelForAccounts(context.WithoutCancel(r.Context()), f.LabelName, f.AccountID)
-
-	s.renderPromptsList(w, ctx, "", "Rule updated")
+	toast := "Rule updated"
+	if !s.ensureLabelForAccounts(ctx, f.LabelName, f.AccountID) {
+		toast = "Rule updated, but " + labelPendingMsg
+	}
+	s.renderPromptsList(w, ctx, "", toast)
 }
 
 func (s *server) handleDeletePrompt(w http.ResponseWriter, r *http.Request) {
@@ -1263,6 +1266,10 @@ type retentionPanelData struct {
 	LabelRules                  []db.LabelRetention
 	AvailableLabelsForExemption []string
 	AvailableLabelsForRules     []string
+
+	// Inherited is the all-accounts settings a single account's panel layers on top of;
+	// nil on the all-accounts panel itself, or when there are none.
+	Inherited *retention.Settings
 }
 
 func (s *server) buildRetentionData(ctx context.Context, accountID int64) retentionPanelData {
@@ -1282,6 +1289,15 @@ func (s *server) buildRetentionData(ctx context.Context, accountID int64) retent
 
 	data.Exemptions, _ = s.store.GetLabelExemptions(ctx, accountID)
 	data.LabelRules, _ = s.store.GetLabelRetention(ctx, accountID)
+
+	if accountID != db.AllAccountsID {
+		shared, err := retention.Load(ctx, s.store, db.AllAccountsID)
+		if err != nil {
+			slog.Error("load all-accounts retention", "err", err)
+		} else if shared.Days > 0 || len(shared.LabelRules) > 0 || len(shared.Exemptions) > 0 {
+			data.Inherited = &shared
+		}
+	}
 
 	return data
 }
@@ -1371,8 +1387,8 @@ func (s *server) handleRetentionQuery(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	id, _ := strconv.ParseInt(idStr, 10, 64)
-	if id == 0 {
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -1390,18 +1406,7 @@ func (s *server) buildRetentionDataWithGmail(ctx context.Context, accountID int6
 	data := s.buildRetentionData(ctx, accountID)
 
 	// Try to fetch Gmail labels for the dropdown
-	account, err := s.store.GetAccount(ctx, accountID)
-	if err != nil {
-		return data // graceful: no labels, return empty dropdowns
-	}
-	svc, err := s.gmailServiceFor(ctx, account)
-	if err != nil {
-		return data // graceful: credentials/oauth unavailable
-	}
-	labels, err := gmail.ListLabels(ctx, svc)
-	if err != nil {
-		return data // graceful: label fetch failure
-	}
+	labels := s.retentionLabelNames(ctx, accountID)
 
 	exemptSet := map[string]bool{}
 	for _, e := range data.Exemptions {
@@ -1412,17 +1417,49 @@ func (s *server) buildRetentionDataWithGmail(ctx context.Context, accountID int6
 		ruleSet[strings.ToLower(r.LabelName)] = true
 	}
 
-	for _, l := range labels {
-		lower := strings.ToLower(l.Name)
+	for _, name := range labels {
+		lower := strings.ToLower(name)
 		if !exemptSet[lower] {
-			data.AvailableLabelsForExemption = append(data.AvailableLabelsForExemption, l.Name)
+			data.AvailableLabelsForExemption = append(data.AvailableLabelsForExemption, name)
 		}
 		if !ruleSet[lower] {
-			data.AvailableLabelsForRules = append(data.AvailableLabelsForRules, l.Name)
+			data.AvailableLabelsForRules = append(data.AvailableLabelsForRules, name)
 		}
 	}
 
 	return data
+}
+
+// retentionLabelNames returns the Gmail label names to offer for accountID's retention
+// settings: that account's labels, or for db.AllAccountsID every account's, deduplicated.
+// Accounts whose labels can't be fetched are skipped, leaving the dropdowns short or empty.
+func (s *server) retentionLabelNames(ctx context.Context, accountID int64) []string {
+	accounts, err := s.store.ListAccounts(ctx)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	seen := map[string]bool{}
+	for _, account := range accounts {
+		if accountID != db.AllAccountsID && account.ID != accountID {
+			continue
+		}
+		svc, err := s.gmailServiceFor(ctx, account)
+		if err != nil {
+			continue
+		}
+		labels, err := gmail.ListLabels(ctx, svc)
+		if err != nil {
+			continue
+		}
+		for _, l := range labels {
+			if !seen[l.Name] {
+				seen[l.Name] = true
+				names = append(names, l.Name)
+			}
+		}
+	}
+	return names
 }
 
 // ============================================================
@@ -1551,7 +1588,7 @@ func (s *server) handleAccountOptions(w http.ResponseWriter, r *http.Request) {
 	case "filter":
 		firstOption = template.HTML(`<option value="">All accounts</option>`)
 	case "retention":
-		firstOption = template.HTML(`<option value="">Select account…</option>`)
+		firstOption = template.HTML(`<option value="">Select account…</option><option value="0">All accounts</option>`)
 	default:
 		firstOption = template.HTML(`<option value="">All accounts (global)</option>`)
 	}
@@ -1624,8 +1661,9 @@ func (s *server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 		safeAccounts[i] = a
 	}
 
-	retentions := make([]accountRetExport, 0, len(accounts))
-	for _, a := range accounts {
+	retentions := make([]accountRetExport, 0, len(accounts)+1)
+	// The all-accounts settings export as an entry with an empty account email.
+	for _, a := range append([]db.Account{{ID: db.AllAccountsID}}, accounts...) {
 		entry := accountRetExport{AccountEmail: a.Email}
 		ret, err := s.store.GetAccountRetention(ctx, a.ID)
 		if err == nil && ret.GlobalDays.Valid {
@@ -2318,24 +2356,43 @@ func (s *server) handlePromptSuggestionDismiss(w http.ResponseWriter, r *http.Re
 // Label pre-creation
 // ============================================================
 
-func (s *server) ensureLabelForAccounts(ctx context.Context, labelName string, accountID sql.NullInt64) {
+// labelPendingMsg is appended to the save toast when pre-creating a rule's label failed.
+const labelPendingMsg = "its label couldn't be created in every account; the next scan will retry"
+
+// ensureLabelForAccounts creates labelName in every account the rule applies to, so it can
+// be picked on the Retention page right away. It must finish before the response is sent:
+// Lambda freezes the environment afterwards, so background work may never run. Reports
+// whether every account succeeded.
+func (s *server) ensureLabelForAccounts(ctx context.Context, labelName string, accountID sql.NullInt64) bool {
 	if labelName == "" {
-		return
+		return true
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	accounts, err := s.store.ListAccounts(ctx)
 	if err != nil {
-		return
+		slog.Error("create label: list accounts", "label", labelName, "err", err)
+		return false
 	}
+	var failed atomic.Bool
+	var wg sync.WaitGroup
 	for _, account := range accounts {
 		if accountID.Valid && accountID.Int64 != account.ID {
 			continue
 		}
-		svc, err := s.gmailServiceFor(ctx, account)
-		if err != nil {
-			continue
-		}
-		_ = gmail.EnsureLabel(ctx, svc, labelName)
+		wg.Go(func() {
+			svc, err := s.gmailServiceFor(ctx, account)
+			if err == nil {
+				err = gmail.EnsureLabel(ctx, svc, labelName)
+			}
+			if err != nil {
+				slog.Error("create label", "label", labelName, "account_id", account.ID, "err", err)
+				failed.Store(true)
+			}
+		})
 	}
+	wg.Wait()
+	return !failed.Load()
 }
 
 // ============================================================

@@ -1,7 +1,19 @@
+{{if eq .AccountID 0}}
+<div class="alert alert-secondary small">These settings apply to every account. An account's own settings are added on top, and win where both set the same age.</div>
+{{else}}{{with .Inherited}}
+<div class="alert alert-secondary small">
+  <div class="fw-medium">Also applied from All accounts:</div>
+  <ul class="mb-0">
+    {{if .Days}}<li>Delete all emails older than {{fmtretention .Days}}</li>{{end}}
+    {{range .LabelRules}}<li>{{.LabelName}}: trash after {{fmtretention .Days}}</li>{{end}}
+    {{range .Exemptions}}<li>{{.LabelName}}: never deleted</li>{{end}}
+  </ul>
+</div>
+{{end}}{{end}}
 <!-- Global rule -->
 <div class="card mb-4">
   <div class="card-body">
-    <h6 class="section-title">Global Retention</h6>
+    <h6 class="section-title">Delete By Age</h6>
     <form hx-post="/fragments/retention/{{.AccountID}}"
           hx-target="#retention-panel"
           hx-swap="innerHTML">

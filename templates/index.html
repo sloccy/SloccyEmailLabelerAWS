@@ -321,6 +321,7 @@
           <tbody id="hist-body"
             hx-get="/fragments/history"
             hx-trigger="intersect once, refreshHistory from:body"
+            hx-include="#hist-filter-form"
             hx-swap="innerHTML">
             <tr><td colspan="8">{{template "empty_state" (dict "Icon" (safeHTML `<svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="16" cy="16" r="12"/><path d="M16 10v6l4 3" stroke-linecap="round" stroke-linejoin="round"/></svg>`) "Text" "No history yet. Labels will appear here after emails are scanned.")}}</td></tr>
           </tbody>

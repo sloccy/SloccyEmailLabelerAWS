@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -253,5 +254,47 @@ func TestCleanupTreatsMissingGlobalRuleAsSuccess(t *testing.T) {
 
 	if err := cleanup(t.Context(), store, svc, accID); err != nil {
 		t.Fatalf("cleanup: want nil for an account with no global rule, got %v", err)
+	}
+}
+
+func TestMerge(t *testing.T) {
+	shared := Settings{
+		Days:       100,
+		LabelRules: []db.LabelRetention{{LabelName: "a", Days: 1}, {LabelName: "b", Days: 2}},
+		Exemptions: []db.LabelExemption{{LabelName: "keep"}},
+	}
+	own := Settings{
+		LabelRules: []db.LabelRetention{{LabelName: "a", Days: 9}},
+		Exemptions: []db.LabelExemption{{LabelName: "mine"}},
+	}
+	got := merge(shared, own)
+	if got.Days != 100 || len(got.LabelRules) != 2 || got.LabelRules[0].Days != 9 || got.LabelRules[1].LabelName != "b" || len(got.Exemptions) != 2 {
+		t.Errorf("merge: %+v", got)
+	}
+	own.Days = 5
+	if got := merge(shared, own); got.Days != 5 {
+		t.Errorf("account days should win, got %d", got.Days)
+	}
+}
+
+func TestCleanupAppliesAllAccountsLabelRule(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	if err := store.AddLabelRetention(ctx, db.AddLabelRetentionParams{AccountID: db.AllAccountsID, LabelName: "promo", Days: 30}); err != nil {
+		t.Fatal(err)
+	}
+	var queried atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/messages", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Query().Get("q"), "label:promo") {
+			queried.Store(true)
+		}
+		writeJSON(t, w, map[string]any{"messages": []any{}})
+	})
+
+	Cleanup(ctx, store, gmailServer(t, mux), 1)
+
+	if !queried.Load() {
+		t.Error("expected the all-accounts label rule to be queried")
 	}
 }

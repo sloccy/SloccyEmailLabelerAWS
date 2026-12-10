@@ -1,11 +1,13 @@
 package retention
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 
 	"github.com/sloccy/ollamail-aws/db"
 	gmailpkg "github.com/sloccy/ollamail-aws/gmail"
@@ -45,16 +47,66 @@ func Cleanup(ctx context.Context, store db.StoreIface, svc *gmailpkg.Client, acc
 	}
 }
 
-func cleanup(ctx context.Context, store db.StoreIface, svc *gmailpkg.Client, accountID int64) error {
-	labelRules, err := store.GetLabelRetention(ctx, accountID)
-	if err != nil {
-		return err
-	}
+// Settings is one scope's retention configuration: an account's own, or the all-accounts one.
+type Settings struct {
+	Days       int64 // delete everything older than this; 0 means off
+	LabelRules []db.LabelRetention
+	Exemptions []db.LabelExemption
+}
 
-	exemptions, err := store.GetLabelExemptions(ctx, accountID)
+// Load reads the retention settings stored under accountID.
+func Load(ctx context.Context, store db.StoreIface, accountID int64) (Settings, error) {
+	var s Settings
+	var err error
+	if s.LabelRules, err = store.GetLabelRetention(ctx, accountID); err != nil {
+		return Settings{}, err
+	}
+	if s.Exemptions, err = store.GetLabelExemptions(ctx, accountID); err != nil {
+		return Settings{}, err
+	}
+	global, err := store.GetAccountRetention(ctx, accountID)
+	if errors.Is(err, db.ErrNotFound) {
+		return s, nil
+	}
+	if err != nil {
+		// A real lookup failure. Swallowing it would silently skip the delete-older-than
+		// rule on any DynamoDB throttle or outage; Cleanup logs what we return.
+		return Settings{}, fmt.Errorf("get account retention: %w", err)
+	}
+	if global.GlobalDays.Valid {
+		s.Days = global.GlobalDays.Int64
+	}
+	return s, nil
+}
+
+// merge layers an account's own settings over the all-accounts ones: label rules and
+// exemptions are combined, and where both set the same label's age or the delete-older-than
+// age, the account's value wins.
+func merge(shared, own Settings) Settings {
+	out := Settings{
+		Days:       cmp.Or(own.Days, shared.Days),
+		LabelRules: slices.Clone(own.LabelRules),
+		Exemptions: slices.Concat(own.Exemptions, shared.Exemptions),
+	}
+	for _, rule := range shared.LabelRules {
+		if !slices.ContainsFunc(own.LabelRules, func(r db.LabelRetention) bool { return r.LabelName == rule.LabelName }) {
+			out.LabelRules = append(out.LabelRules, rule)
+		}
+	}
+	return out
+}
+
+func cleanup(ctx context.Context, store db.StoreIface, svc *gmailpkg.Client, accountID int64) error {
+	shared, err := Load(ctx, store, db.AllAccountsID)
 	if err != nil {
 		return err
 	}
+	own, err := Load(ctx, store, accountID)
+	if err != nil {
+		return err
+	}
+	settings := merge(shared, own)
+	labelRules, exemptions := settings.LabelRules, settings.Exemptions
 	exemptSet := make(map[string]bool, len(exemptions))
 	for _, e := range exemptions {
 		exemptSet[e.LabelName] = true
@@ -72,18 +124,8 @@ func cleanup(ctx context.Context, store db.StoreIface, svc *gmailpkg.Client, acc
 		})
 	}
 
-	// Global retention rule
-	retention, err := store.GetAccountRetention(ctx, accountID)
-	if errors.Is(err, db.ErrNotFound) {
-		// No global rule for this account — label rules above were the whole job.
-		return nil
-	}
-	if err != nil {
-		// A real lookup failure. Returning nil here would silently skip global
-		// retention on any DynamoDB throttle or outage; Cleanup logs what we return.
-		return fmt.Errorf("get account retention: %w", err)
-	}
-	if !retention.GlobalDays.Valid {
+	// Delete-older-than rule
+	if settings.Days <= 0 {
 		return nil
 	}
 
@@ -97,7 +139,7 @@ func cleanup(ctx context.Context, store db.StoreIface, svc *gmailpkg.Client, acc
 	}
 
 	trashOlderThan(ctx, svc, trashed, "global", func() ([]string, error) {
-		return gmailpkg.FetchEmailsOlderThan(ctx, svc, clampDays(retention.GlobalDays.Int64), "", excludeLabels, maxPages)
+		return gmailpkg.FetchEmailsOlderThan(ctx, svc, clampDays(settings.Days), "", excludeLabels, maxPages)
 	})
 	return nil
 }

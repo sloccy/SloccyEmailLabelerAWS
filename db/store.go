@@ -1577,7 +1577,10 @@ func (s *Store) GetHistoryFiltered(ctx context.Context, f HistoryFilter) (Histor
 	filterVals := map[string]types.AttributeValue{}
 	switch {
 	case f.Unmatched:
-		filterExpr = aws.String("attribute_not_exists(promptId)")
+		// A no-match row stores promptId as an explicit NULL (nil pointers marshal that
+		// way), which attribute_not_exists alone does not match.
+		filterExpr = aws.String("attribute_not_exists(promptId) OR attribute_type(promptId, :null)")
+		filterVals[":null"] = sv("NULL")
 	case f.PromptID != nil:
 		filterExpr = aws.String("promptId = :pid")
 		filterVals[":pid"] = nv(*f.PromptID)

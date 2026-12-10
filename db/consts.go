@@ -70,3 +70,7 @@ const (
 	exprStatus    = ":st"
 	exprUpdatedAt = ":ua"
 )
+
+// AllAccountsID is the account ID that retention settings applying to every account are
+// stored under. Real account IDs come from a counter that starts at 1.
+const AllAccountsID int64 = 0
