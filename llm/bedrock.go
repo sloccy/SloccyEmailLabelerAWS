@@ -1949,10 +1949,19 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 	// potentially several round trips — runs concurrently with ListFoundationModels instead
 	// of serialized ahead of it.
 	var cat *pricingCatalog
+	var marketplace marketplaceCatalog
 	var pricingWG sync.WaitGroup
+	pc := c.pricingClient()
+	pricingWG.Go(func() {
+		// Non-fatal, like the fetch below: on error these models just show no price.
+		mc, err := fetchMarketplaceCatalog(ctx, pc)
+		if err == nil {
+			marketplace = mc
+		}
+	})
 	pricingWG.Go(func() {
 		var pricingErr error
-		cat, pricingErr = fetchPricingCatalog(ctx, c.pricingClient())
+		cat, pricingErr = fetchPricingCatalog(ctx, pc)
 		if pricingErr != nil {
 			cat = newPricingCatalog()
 		}
@@ -1966,8 +1975,10 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 		return nil, fmt.Errorf("list foundation models: %w", err)
 	}
 	pricingWG.Wait()
+	cat.marketplace = marketplace
 	type summary struct {
 		id       string
+		name     string
 		modality modelModality
 	}
 	var summaries []summary
@@ -1980,7 +1991,7 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 			textIn:  slices.Contains(m.InputModalities, bedrocktypes.ModelModalityText),
 			textOut: slices.Contains(m.OutputModalities, bedrocktypes.ModelModalityText),
 		}
-		summaries = append(summaries, summary{id: id, modality: mod})
+		summaries = append(summaries, summary{id: id, name: aws.ToString(m.ModelName), modality: mod})
 
 		// Foundation-model dropdown entry: text-in/out, streaming, on-demand.
 		if seen[id] || !mod.textIn || !mod.textOut {
@@ -1998,6 +2009,9 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 		}
 		seen[id] = true
 		inCost, outCost, flexIn, flexOut, flexCapable := cat.pricesFor(id)
+		if inCost == CostUnknown {
+			inCost, outCost, _ = cat.marketplace.prices(aws.ToString(m.ModelName), "")
+		}
 		opts = append(opts, ModelOption{
 			ID:                  id,
 			Label:               label,
@@ -2019,6 +2033,23 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 			}
 		}
 		return modelModality{}, false
+	}
+
+	// nameOf resolves a profile's underlying model display name. Unlike modalityOf it
+	// only extends base by a ":" suffix: "...claude-fable-5" is also a prefix of
+	// "...claude-fable-5-1", a different model with a different price.
+	nameOf := func(base string) string {
+		for _, s := range summaries {
+			if s.id == base {
+				return s.name
+			}
+		}
+		for _, s := range summaries {
+			if strings.HasPrefix(s.id, base+":") {
+				return s.name
+			}
+		}
+		return ""
 	}
 
 	// System-defined inference profiles (cross-region; e.g. us.amazon.nova-micro-v1:0).
@@ -2046,6 +2077,9 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 		seen[id] = true
 		base := baseModelID(id)
 		inCost, outCost, flexIn, flexOut, flexCapable := cat.pricesFor(base)
+		if inCost == CostUnknown {
+			inCost, outCost, _ = cat.marketplace.prices(nameOf(base), profileRegion(id))
+		}
 		opts = append(opts, ModelOption{
 			ID:                  id,
 			Label:               label,

@@ -17,17 +17,27 @@ import (
 // It sorts last in the model dropdown.
 const CostUnknown = -1.0
 
-// directionInput identifies the input-token price direction, as opposed to output.
-const directionInput = "input"
+// directionInput and directionOutput are the two token price directions.
+const (
+	directionInput  = "input"
+	directionOutput = "output"
+)
 
 // pricingRegion is where the AWS Price List API is queried. It's a single global
 // catalog (the API itself only runs in us-east-1/ap-south-1, regardless of which
 // regions the priced models actually run in) — so this has no bearing on the geo
 // policy applied elsewhere (see ListAvailableModels, ModelOption.ProfileRegion, and
-// classifyModelAllowed). Note the catalog still isn't exhaustive: Anthropic's current
-// Claude lineup (3.5+, 4.x, 5) has no published Bedrock on-demand SKU at all under any
-// name, so those models always resolve to CostUnknown regardless of matching logic.
+// classifyModelAllowed).
 const pricingRegion = "us-east-1"
+
+// Bedrock prices are split across two Price List service codes: AWS's own and
+// open-weight models are under serviceBedrock, while models sold through AWS Marketplace
+// (Claude, GPT-5/6, Palmyra, Pegasus, ...) are under serviceMarketplace. The API can lag
+// a model launch, so a brand-new model may be in neither and resolves to CostUnknown.
+const (
+	serviceBedrock     = "AmazonBedrock"
+	serviceMarketplace = "AmazonBedrockFoundationModels"
+)
 
 // usageTypeRegionPrefixRe strips the Price List usage type's region shorthand (e.g.
 // "USE1-", "EU-", "APS4-", "SAE1-") — always a leading run of uppercase letters/digits,
@@ -65,13 +75,19 @@ func bedrockPriceBaseID(usageType string) (base, direction, tier string, ok bool
 		rest = s[m[0]+1:] // +1 skips the leading "-" the regex matched on
 	}
 
+	// Nova Sonic's text-token SKUs are named "NovaSonic2.5-text-...", while the model id
+	// is "nova-2-5-sonic".
+	if m := novaSonicTextRe.FindStringSubmatch(base); m != nil {
+		base = "nova-" + m[1] + "-sonic"
+	}
+
 	var tail string
 	switch {
 	case strings.HasPrefix(rest, "input-tokens"):
 		direction = directionInput
 		tail = rest[len("input-tokens"):]
 	case strings.HasPrefix(rest, "output-tokens"):
-		direction = "output"
+		direction = directionOutput
 		tail = rest[len("output-tokens"):]
 	default:
 		return "", "", "", false
@@ -88,6 +104,12 @@ func bedrockPriceBaseID(usageType string) (base, direction, tier string, ok bool
 }
 
 var legacyDirectionRe = regexp.MustCompile(`-(?:input-tokens|output-tokens)`)
+
+var novaSonicTextRe = regexp.MustCompile(`^novasonic(\d+\.\d+)-text$`)
+
+// zeroMinorRe matches a ".0" minor version, which Bedrock ids omit ("Nova2.0Lite" in the
+// Price List is "nova-2-lite").
+var zeroMinorRe = regexp.MustCompile(`(\d)\.0(\D|$)`)
 
 // trailingNoiseRe strips id suffixes that are noise for matching, not part of the
 // model family/size: API version markers ("-v1:0"), context-window/modality markers
@@ -127,12 +149,25 @@ func normalizeKey(s string) string {
 // "NovaLite") while others coincide with the family name anyway (Price List's
 // "DeepSeek-R1" already includes the vendor word that Bedrock's "deepseek." supplies).
 func candidateKeys(id string) []string {
-	id = stripTrailingNoise(id)
+	id = zeroMinorRe.ReplaceAllString(stripTrailingNoise(id), "$1$2")
 	keys := []string{normalizeKey(id)}
 	if _, after, found := strings.Cut(id, "."); found {
 		if stripped := normalizeKey(after); stripped != keys[0] {
 			keys = append(keys, stripped)
 		}
+	}
+	return keys
+}
+
+var yearMonthRe = regexp.MustCompile(`-\d{4}$`)
+
+// lookupKeys is candidateKeys plus, as a last resort, the keys without a YYMM release
+// stamp: the legacy name "MistralLarge" is "mistral-large-2402" in Bedrock. Only lookups
+// use it, since other entries ("PixtralLarge2502") need the stamp to match.
+func lookupKeys(id string) []string {
+	keys := candidateKeys(id)
+	if base := stripTrailingNoise(id); yearMonthRe.MatchString(base) {
+		keys = append(keys, candidateKeys(yearMonthRe.ReplaceAllString(base, ""))...)
 	}
 	return keys
 }
@@ -147,6 +182,7 @@ type pricingCatalog struct {
 	flexInputPricePer1M  map[string]float64
 	flexOutputPricePer1M map[string]float64
 	flexCapable          map[string]bool
+	marketplace          marketplaceCatalog
 }
 
 // newPricingCatalog returns an empty catalog with every map initialized (never nil) — the
@@ -168,8 +204,58 @@ func newPricingCatalog() *pricingCatalog {
 func fetchPricingCatalog(ctx context.Context, pc *pricing.Client) (*pricingCatalog, error) {
 	cat := newPricingCatalog()
 
+	err := forEachPriceEntry(ctx, pc, serviceBedrock, func(e priceListEntry) {
+		base, direction, tier, ok := bedrockPriceBaseID(e.Product.Attributes.UsageType)
+		if !ok {
+			return
+		}
+		// The usage-type tail (see bedrockPriceBaseID) and the service_tier
+		// attribute are two independent signals for the same thing on "mantle"
+		// entries; legacy entries only ever carry it via the usage-type tail.
+		effTier := e.Product.Attributes.ServiceTier
+		if effTier == "" {
+			effTier = tier
+		}
+		if effTier == "flex" {
+			for _, k := range candidateKeys(base) {
+				cat.flexCapable[k] = true
+			}
+			if price := firstOnDemandPricePer1K(e); price > 0 {
+				dst := cat.flexInputPricePer1M
+				if direction != directionInput {
+					dst = cat.flexOutputPricePer1M
+				}
+				for _, k := range candidateKeys(base) {
+					dst[k] = price * 1000
+				}
+			}
+			return
+		}
+		if effTier != "standard" && effTier != "" {
+			return
+		}
+		price := firstOnDemandPricePer1K(e)
+		if price <= 0 {
+			return
+		}
+		dst := cat.inputPricePer1M
+		if direction != directionInput {
+			dst = cat.outputPricePer1M
+		}
+		for _, k := range candidateKeys(base) {
+			dst[k] = price * 1000 // $/1K tokens -> $/1M tokens
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cat, nil
+}
+
+// forEachPriceEntry calls fn for every pricingRegion product under serviceCode.
+func forEachPriceEntry(ctx context.Context, pc *pricing.Client, serviceCode string, fn func(priceListEntry)) error {
 	paginator := pricing.NewGetProductsPaginator(pc, &pricing.GetProductsInput{
-		ServiceCode: aws.String("AmazonBedrock"),
+		ServiceCode: aws.String(serviceCode),
 		Filters: []pricingtypes.Filter{
 			{Type: pricingtypes.FilterTypeTermMatch, Field: aws.String("regionCode"), Value: aws.String(pricingRegion)},
 		},
@@ -177,56 +263,17 @@ func fetchPricingCatalog(ctx context.Context, pc *pricing.Client) (*pricingCatal
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("get products: %w", err)
+			return fmt.Errorf("get products (%s): %w", serviceCode, err)
 		}
 		for _, raw := range page.PriceList {
 			var e priceListEntry
 			if err := json.Unmarshal([]byte(raw), &e); err != nil {
 				continue
 			}
-			base, direction, tier, ok := bedrockPriceBaseID(e.Product.Attributes.UsageType)
-			if !ok {
-				continue
-			}
-			// The usage-type tail (see bedrockPriceBaseID) and the service_tier
-			// attribute are two independent signals for the same thing on "mantle"
-			// entries; legacy entries only ever carry it via the usage-type tail.
-			effTier := e.Product.Attributes.ServiceTier
-			if effTier == "" {
-				effTier = tier
-			}
-			if effTier == "flex" {
-				for _, k := range candidateKeys(base) {
-					cat.flexCapable[k] = true
-				}
-				if price := firstOnDemandPricePer1K(e); price > 0 {
-					dst := cat.flexInputPricePer1M
-					if direction != directionInput {
-						dst = cat.flexOutputPricePer1M
-					}
-					for _, k := range candidateKeys(base) {
-						dst[k] = price * 1000
-					}
-				}
-				continue
-			}
-			if effTier != "standard" && effTier != "" {
-				continue
-			}
-			price := firstOnDemandPricePer1K(e)
-			if price <= 0 {
-				continue
-			}
-			dst := cat.inputPricePer1M
-			if direction != directionInput {
-				dst = cat.outputPricePer1M
-			}
-			for _, k := range candidateKeys(base) {
-				dst[k] = price * 1000 // $/1K tokens -> $/1M tokens
-			}
+			fn(e)
 		}
 	}
-	return cat, nil
+	return nil
 }
 
 // priceListEntry is the subset of a Price List product JSON blob (one element of
@@ -237,11 +284,14 @@ type priceListEntry struct {
 		Attributes struct {
 			UsageType   string `json:"usagetype"`
 			ServiceTier string `json:"service_tier"`
+			Model       string `json:"model"`   // marketplace entries only
+			Feature     string `json:"feature"` // marketplace entries only
 		} `json:"attributes"`
 	} `json:"product"`
 	Terms struct {
 		OnDemand map[string]struct {
 			PriceDimensions map[string]struct {
+				Unit         string `json:"unit"`
 				PricePerUnit struct {
 					USD string `json:"USD"`
 				} `json:"pricePerUnit"`
@@ -288,7 +338,7 @@ func keysMatch(a, b string) bool {
 // lookup finds the first catalog entry matching any candidate key of id, trying exact
 // matches (over all candidates) before falling back to the fuzzy keysMatch.
 func lookup[V any](cat map[string]V, id string) (V, bool) {
-	return lookupCands(cat, candidateKeys(id))
+	return lookupCands(cat, lookupKeys(id))
 }
 
 // lookupCands is lookup's core against an already-computed candidate-key list — split out
@@ -344,7 +394,7 @@ func (cat *pricingCatalog) isFlexCapable(baseModelID string) bool {
 // FetchModels, run twice: once per foundation model, once per inference profile) called all
 // five back to back for the same id, so this replaces 5x the work with 1x.
 func (cat *pricingCatalog) pricesFor(baseModelID string) (inPrice, outPrice, flexIn, flexOut float64, flexCapable bool) {
-	cands := candidateKeys(baseModelID)
+	cands := lookupKeys(baseModelID)
 	priceOr := func(m map[string]float64) float64 {
 		if v, ok := lookupCands(m, cands); ok {
 			return v
