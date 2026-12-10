@@ -478,6 +478,35 @@ function bulkActionToggle(checkbox) {
   _toggleImproveWrap(row, '.bulk-improve-wrap', anyChecked);
 }
 
+// ---- Rule examples modal ----
+
+function filterExamples(button) {
+  button.closest('.examples-content').dataset.filter = button.dataset.examplesFilter;
+  applyExamplesFilter();
+}
+
+// Hides rows outside the chosen filter and recounts each filter button, from the rows on
+// the page, so an edit or delete is reflected without another request.
+function applyExamplesFilter() {
+  const body = document.querySelector('#examples-modal .examples-content');
+  if (!body) return;
+  const matches = (row, filter) => filter === 'all'
+    || (filter === 'missed' ? row.dataset.missed === 'true' : row.dataset.verdict === filter);
+  const rows = Array.from(body.querySelectorAll('.example-row'));
+  rows.forEach(row => row.classList.toggle('d-none', !matches(row, body.dataset.filter)));
+  body.querySelectorAll('[data-examples-filter]').forEach(button => {
+    const filter = button.dataset.examplesFilter;
+    button.classList.toggle('active', filter === body.dataset.filter);
+    button.querySelector('[data-examples-count]').textContent = rows.filter(row => matches(row, filter)).length;
+  });
+}
+
+document.getElementById('examples-modal')?.addEventListener('htmx:afterSettle', applyExamplesFilter);
+// Emptied on close so the next rule's pop-up doesn't flash the previous rule's rows.
+document.getElementById('examples-modal')?.addEventListener('hidden.bs.modal', () => {
+  document.getElementById('examples-modal-body').innerHTML = '';
+});
+
 function bulkRecategorizeOpen() {
   const keys = bulkSelectedKeys();
   if (keys.length === 0) return;

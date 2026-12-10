@@ -2448,6 +2448,29 @@ func (s *Store) InsertPromptExamples(ctx context.Context, examples []PromptExamp
 	return s.batchPut(ctx, items)
 }
 
+// GetPromptExample returns one example by its key, or ErrNotFound.
+func (s *Store) GetPromptExample(ctx context.Context, promptID int64, verdict, createdAt string, id int64) (PromptExample, error) {
+	item, err := s.getKeyedItem(ctx, pkExample(promptID), exampleSK(verdict, createdAt, id))
+	if err != nil {
+		return PromptExample{}, err
+	}
+	if item == nil {
+		return PromptExample{}, ErrNotFound
+	}
+	return itemToPromptExample(item), nil
+}
+
+// PutPromptExample writes an edited example under its existing ID and CreatedAt, so it
+// keeps its place in the corpus. The verdict is part of the key: a caller changing it has
+// to delete the old row too.
+func (s *Store) PutPromptExample(ctx context.Context, e PromptExample) error {
+	_, err := s.ddb.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: aws.String(s.table),
+		Item:      promptExampleItem(e),
+	})
+	return err
+}
+
 // ListExamplesByVerdict returns the newest limit examples of one verdict for a prompt. The
 // KeyConditionExpression's begins_with(SK, verdict+"#") scopes the query to that verdict's
 // contiguous SK range — DynamoDB seeks directly there rather than scanning the rest of the

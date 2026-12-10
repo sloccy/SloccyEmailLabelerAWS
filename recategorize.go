@@ -284,6 +284,13 @@ func (s *server) recordReviews(ctx context.Context, promptByID map[int64]db.Prom
 	if err := s.store.DeletePromptExamples(ctx, remove); err != nil {
 		slog.Error("review: delete superseded examples", "err", err)
 	}
+	s.settleExampleChange(ctx, write, remove)
+	return agreed, missed
+}
+
+// settleExampleChange brings the version counters and improve queue into step after the
+// rows in remove have been replaced by those in write.
+func (s *server) settleExampleChange(ctx context.Context, write, remove []db.PromptExample) {
 	incrementVersionObservedFor(ctx, s.store, write, remove...)
 
 	// A correction that has been taken back no longer calls for improving the rule.
@@ -306,7 +313,28 @@ func (s *server) recordReviews(ctx context.Context, promptByID map[int64]db.Prom
 			}
 		}
 	}
-	return agreed, missed
+}
+
+// editExample returns ex with one of its two facts flipped, for the examples pop-up.
+// "verdict" changes whether the rule should match: what the model originally said stays, so
+// whether it was wrong flips too. "missed" corrects the record of what the model said.
+func editExample(ex db.PromptExample, field string) (db.PromptExample, bool) {
+	switch field {
+	case "verdict":
+		if ex.Verdict == db.VerdictConfirmedPositive {
+			ex.Verdict = db.VerdictConfirmedNegative
+		} else {
+			ex.Verdict = db.VerdictConfirmedPositive
+		}
+		ex.Missed = !ex.Missed
+	case "missed":
+		ex.Missed = !ex.Missed
+	default:
+		return ex, false
+	}
+	// Whatever a suggestion fixed no longer describes this row.
+	ex.ResolvedBySuggestionID = nil
+	return ex, true
 }
 
 func (s *server) handleRecategorizeForm(w http.ResponseWriter, r *http.Request) {

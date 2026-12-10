@@ -390,6 +390,7 @@ func TestPromptExamplesListTemplate_Renders(t *testing.T) {
 	example := db.PromptExample{
 		CreatedAt: "2026-08-01 09:12:03", Sender: "a@example.com", Subject: "Weekly digest",
 		BodyExcerpt: "line one\nline two", Note: "not a newsletter", Missed: true,
+		Verdict: db.VerdictConfirmedNegative,
 	}
 
 	cases := []struct {
@@ -402,28 +403,27 @@ func TestPromptExamplesListTemplate_Renders(t *testing.T) {
 			name:         "empty corpus explains itself",
 			view:         promptExamplesView{ID: 1},
 			wantContains: []string{"examples-content", "No examples recorded yet"},
-			wantAbsent:   []string{"Showing the newest"},
+			wantAbsent:   []string{"example-row", "Clear all"},
 		},
 		{
-			name: "populated group renders the example and whether it was missed",
-			view: promptExamplesView{ID: 1, Groups: []exampleGroup{
-				{Verdict: db.VerdictConfirmedNegative, Label: verdictLabels[db.VerdictConfirmedNegative], Examples: []db.PromptExample{example}},
-			}},
-			wantContains: []string{"examples-content", "Weekly digest", "a@example.com", "not a newsletter", "missed"},
-			wantAbsent:   []string{"Showing the newest"},
+			name: "a row is rendered with its state and edit controls",
+			view: promptExamplesView{ID: 1, Name: "News", Rows: []db.PromptExample{example}},
+			wantContains: []string{
+				"News", "Weekly digest", "a@example.com", "not a newsletter", `data-missed="true"`,
+				`data-verdict="nomatch"`, "/fragments/prompts/0/examples/delete", "Clear all",
+			},
+			wantAbsent: []string{"Only the newest"},
 		},
 		{
-			name: "a full group says there are more",
-			view: promptExamplesView{ID: 1, Groups: []exampleGroup{
-				{Verdict: db.VerdictConfirmedPositive, Label: verdictLabels[db.VerdictConfirmedPositive], Examples: []db.PromptExample{example}, More: true},
-			}},
-			wantContains: []string{"Showing the newest"},
+			name:         "a truncated list says so",
+			view:         promptExamplesView{ID: 1, Rows: []db.PromptExample{example}, More: true},
+			wantContains: []string{"Only the newest"},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			if err := tmpl.ExecuteTemplate(&buf, "prompt_examples_list.html", c.view); err != nil {
+			if err := tmpl.ExecuteTemplate(&buf, "prompt_examples_modal.html", c.view); err != nil {
 				t.Fatalf("execute: %v", err)
 			}
 			got := buf.String()

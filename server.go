@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -283,6 +284,8 @@ func (s *server) registerRoutes() {
 	s.mux.HandleFunc("GET /fragments/prompts/{id}/view", s.handleViewPrompt)
 	s.mux.HandleFunc("GET /fragments/prompts/{id}/examples-count", s.handlePromptExamplesBadge)
 	s.mux.HandleFunc("GET /fragments/prompts/{id}/examples", s.handlePromptExamples)
+	s.mux.HandleFunc("POST /fragments/prompts/{id}/examples/edit", s.handleEditPromptExample)
+	s.mux.HandleFunc("POST /fragments/prompts/{id}/examples/delete", s.handleDeletePromptExample)
 	s.mux.HandleFunc("POST /fragments/prompts/{id}/clear-examples", s.handleClearPromptExamples)
 	s.mux.HandleFunc("GET /fragments/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PATCH /fragments/settings", s.handleUpdateSettings)
@@ -687,63 +690,119 @@ func (s *server) handlePromptExamplesBadge(w http.ResponseWriter, r *http.Reques
 	s.fragmentResponse(w, "prompt_examples_badge.html", promptExamplesBadgeData{ID: id, Total: total}, "")
 }
 
-// promptExamplesPerVerdict bounds how many of each verdict's examples the expandable list on
-// a prompt card shows. Deliberately small: a long-lived, actively-reviewed rule can still
-// accumulate a large corpus over time, and the point of this panel is "what has this rule
-// actually learned lately", not a full corpus dump — which would also be a much larger
-// Query per expand against a 2-RCU table.
-const promptExamplesPerVerdict = 25
-
-// promptExamplesView feeds prompt_examples_list.html: one group per verdict, newest first.
+// promptExamplesView feeds prompt_examples_modal.html: a rule's examples, newest first.
+// More reports that the corpus holds further rows past those shown.
 type promptExamplesView struct {
-	ID     int64
-	Groups []exampleGroup
+	ID   int64
+	Name string
+	Rows []db.PromptExample
+	More bool
 }
 
-// handlePromptExamples renders the read-only expansion of a prompt card's example corpus.
-// Lazy-loaded on the card's <details> opening (hx-trigger="toggle once") rather than with
-// the card itself, for the same reason handlePromptExamplesBadge is: this is three Query
-// calls, and the prompts list renders on every page load.
-//
-// Deliberately does not call CountExamplesByVerdict — the badge beside it already shows the
-// corpus total, and the count path paginates a whole partition per verdict. Instead each
-// verdict is fetched one row over the display cap, so a full group can say so without a
-// second round trip.
+// handlePromptExamples renders the examples pop-up for a rule. It shows as many per verdict
+// as prompt improvement reads (rawExampleLimit), so anything that feeds it can be fixed.
 func (s *server) handlePromptExamples(w http.ResponseWriter, r *http.Request) {
 	id := pathInt(r, "id")
 	ctx := r.Context()
 	view := promptExamplesView{ID: id}
+	if p, err := s.store.GetPrompt(ctx, id); err == nil {
+		view.Name = p.Name
+	}
 	for _, v := range db.VerdictOrder {
-		examples, err := s.store.ListExamplesByVerdict(ctx, id, v, promptExamplesPerVerdict+1)
+		examples, err := s.store.ListExamplesByVerdict(ctx, id, v, rawExampleLimit+1)
 		if err != nil {
 			slog.Error("list prompt examples", "prompt_id", id, "verdict", v, "err", err)
 			continue
 		}
-		if len(examples) == 0 {
-			continue
+		if len(examples) > rawExampleLimit {
+			view.More = true
+			examples = examples[:rawExampleLimit]
 		}
-		g := exampleGroup{Verdict: v, Label: verdictLabels[v]}
-		if len(examples) > promptExamplesPerVerdict {
-			g.More = true
-			examples = examples[:promptExamplesPerVerdict]
-		}
-		g.Examples = examples
-		view.Groups = append(view.Groups, g)
+		view.Rows = append(view.Rows, examples...)
 	}
-	s.fragmentResponse(w, "prompt_examples_list.html", view, "")
+	slices.SortStableFunc(view.Rows, func(a, b db.PromptExample) int {
+		return cmp.Or(cmp.Compare(b.CreatedAt, a.CreatedAt), cmp.Compare(b.ID, a.ID))
+	})
+	s.fragmentResponse(w, "prompt_examples_modal.html", view, "")
+}
+
+// requestedExample loads the example a pop-up row's hidden fields identify, writing the
+// error response if it can't.
+func (s *server) requestedExample(w http.ResponseWriter, r *http.Request) (db.PromptExample, bool) {
+	exID, err := strconv.ParseInt(r.FormValue("exId"), 10, 64)
+	if err != nil {
+		http.Error(w, "bad example id", http.StatusBadRequest)
+		return db.PromptExample{}, false
+	}
+	ex, err := s.store.GetPromptExample(r.Context(), pathInt(r, "id"), r.FormValue("verdict"), r.FormValue("createdAt"), exID)
+	if err != nil {
+		slog.Error("get prompt example", "prompt_id", pathInt(r, "id"), "err", err)
+		http.Error(w, "example not found", http.StatusNotFound)
+		return db.PromptExample{}, false
+	}
+	return ex, true
+}
+
+// examplesChanged tells the rule's card to refresh its example count.
+func examplesChanged(w http.ResponseWriter, promptID int64) {
+	setHxTrigger(w, map[string]any{fmt.Sprintf("examples-changed-%d", promptID): true})
+}
+
+func (s *server) handleEditPromptExample(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	old, ok := s.requestedExample(w, r)
+	if !ok {
+		return
+	}
+	edited, ok := editExample(old, r.FormValue("field"))
+	if !ok {
+		http.Error(w, "unknown field", http.StatusBadRequest)
+		return
+	}
+	// Write before deleting, so a failure can't lose the example.
+	if err := s.store.PutPromptExample(ctx, edited); err != nil {
+		slog.Error("edit prompt example", "prompt_id", old.PromptID, "err", err)
+		http.Error(w, "save failed", http.StatusInternalServerError)
+		return
+	}
+	if edited.Verdict != old.Verdict {
+		if err := s.store.DeletePromptExamples(ctx, []db.PromptExample{old}); err != nil {
+			slog.Error("edit prompt example: delete old row", "prompt_id", old.PromptID, "err", err)
+		}
+	}
+	s.settleExampleChange(ctx, []db.PromptExample{edited}, []db.PromptExample{old})
+	examplesChanged(w, old.PromptID)
+	s.render(w, "example_row", edited)
+}
+
+func (s *server) handleDeletePromptExample(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	ex, ok := s.requestedExample(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.DeletePromptExamples(ctx, []db.PromptExample{ex}); err != nil {
+		slog.Error("delete prompt example", "prompt_id", ex.PromptID, "err", err)
+		http.Error(w, "delete failed", http.StatusInternalServerError)
+		return
+	}
+	s.settleExampleChange(ctx, nil, []db.PromptExample{ex})
+	examplesChanged(w, ex.PromptID)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8") // empty body removes the row
 }
 
 // handleClearPromptExamples deletes a rule's entire example corpus — the escape hatch for
 // when the rule's intent has changed enough that its recorded history would mislead the
 // next AI prompt improvement round (see DeleteExamplesForPrompt's doc comment). Returns the
-// same badge fragment so the card updates in place to "0 examples".
+// emptied pop-up.
 func (s *server) handleClearPromptExamples(w http.ResponseWriter, r *http.Request) {
 	id := pathInt(r, "id")
 	ctx := r.Context()
 	if err := s.store.DeleteExamplesForPrompt(ctx, id); err != nil {
 		slog.Error("clear prompt examples", "prompt_id", id, "err", err)
 	}
-	s.fragmentResponse(w, "prompt_examples_badge.html", promptExamplesBadgeData{ID: id, Total: 0}, "Examples cleared")
+	examplesChanged(w, id)
+	s.handlePromptExamples(w, r)
 }
 
 func buildAccountMap(accounts []db.ListAccountsSafeRow) map[int64]string {
@@ -1889,7 +1948,7 @@ func (s *server) handleGenerateStream(w http.ResponseWriter, r *http.Request) {
 
 // improveQueueCardView is one queue card's render shape. MoreEmails is FlaggedCount minus
 // how many QueuedEmailRef the entry actually carries (see queuedEmailDisplayCap, db/models.go)
-// — the "…N more" line prompt_examples_list.html already uses this same pattern for.
+// — the "…N more" line prompt_examples_modal.html already uses this same pattern for.
 type improveQueueCardView struct {
 	PromptID     int64
 	PromptName   string
@@ -2094,17 +2153,11 @@ type suggestionView struct {
 }
 
 // exampleGroup is one verdict's worth of a rule's example corpus, labeled for display.
-// Shared by prompt_suggestion_detail.html (the curated set the improver saw) and
-// prompt_examples_list.html (the newest rows of the live corpus, on the prompt card).
+// Used by prompt_suggestion_detail.html for the curated set the improver saw.
 type exampleGroup struct {
 	Verdict  string
 	Label    string
 	Examples []db.PromptExample
-
-	// More reports that the corpus holds further rows past Examples. Only the prompt-card
-	// list sets it — the suggestion detail view shows exactly what went into the improve
-	// call, so "there are more" would be meaningless there.
-	More bool
 }
 
 // verdictLabels turns a stored verdict into the phrasing both example views show. Written

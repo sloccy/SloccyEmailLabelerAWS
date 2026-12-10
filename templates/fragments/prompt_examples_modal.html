@@ -1,0 +1,81 @@
+{{/* A rule's example corpus, opened in #examples-modal from the count badge on its card.
+     Every row is editable: an example is what prompt improvement learns from, and a wrong
+     one is worth fixing without throwing away the rest. */}}
+<div class="modal-header">
+  <h5 class="modal-title" id="examples-modal-label">Examples{{if .Name}} &middot; {{.Name}}{{end}}</h5>
+  <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+</div>
+<div class="modal-body examples-content" data-filter="all">
+  {{if .Rows}}
+  <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+    <div class="btn-group btn-group-sm flex-wrap" role="group" aria-label="Filter examples">
+      <button type="button" class="btn btn-outline-secondary active" data-examples-filter="all" onclick="filterExamples(this)">All <span data-examples-count></span></button>
+      <button type="button" class="btn btn-outline-secondary" data-examples-filter="match" onclick="filterExamples(this)">Should match <span data-examples-count></span></button>
+      <button type="button" class="btn btn-outline-secondary" data-examples-filter="nomatch" onclick="filterExamples(this)">Should not match <span data-examples-count></span></button>
+      <button type="button" class="btn btn-outline-secondary" data-examples-filter="missed" onclick="filterExamples(this)">Rule got it wrong <span data-examples-count></span></button>
+    </div>
+    <button type="button" class="btn btn-outline-danger btn-sm ms-auto"
+      hx-post="/fragments/prompts/{{.ID}}/clear-examples"
+      hx-target="#examples-modal-body"
+      hx-swap="innerHTML"
+      hx-confirm="Clear all stored examples for this rule? AI prompt improvement will start from scratch again. This can't be undone.">Clear all</button>
+  </div>
+  <p class="small text-muted">Changes here affect prompt improvement only. To change an email's labels in Gmail, recategorize it on the History page.</p>
+  <ul class="list-unstyled mb-0">
+    {{range .Rows}}{{template "example_row" .}}{{end}}
+  </ul>
+  {{if .More}}
+  <div class="small text-muted mt-2">Only the newest examples are shown. Older ones are stored but no longer feed prompt improvement.</div>
+  {{end}}
+  {{else}}
+  <div class="small text-muted">No examples recorded yet. They accumulate as you recategorize or confirm emails on the History page.</div>
+  {{end}}
+</div>
+
+{{define "example_row"}}
+{{$match := eq .Verdict "confirmed_positive"}}
+<li class="example-row border-top py-2" data-verdict="{{if $match}}match{{else}}nomatch{{end}}" data-missed="{{.Missed}}">
+  <input type="hidden" name="verdict" value="{{.Verdict}}">
+  <input type="hidden" name="createdAt" value="{{.CreatedAt}}">
+  <input type="hidden" name="exId" value="{{.ID}}">
+  <div class="d-flex flex-wrap justify-content-between gap-2">
+    <div class="small flex-grow-1" style="min-width:0;flex-basis:18rem">
+      <div>
+        <span class="font-monospace text-muted">{{fmtdate .CreatedAt}}</span>
+        {{if .ResolvedBySuggestionID}}<span class="badge border text-secondary ms-1" title="Already built into the rule by an applied suggestion">resolved</span>{{end}}
+      </div>
+      <div class="text-break">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</div>
+      <div class="text-muted text-break">{{if .Sender}}{{.Sender}}{{else}}&mdash;{{end}}</div>
+      {{with .Note}}<div class="fst-italic text-muted">{{.}}</div>{{end}}
+      {{with .BodyExcerpt}}
+      <details class="mt-1">
+        <summary class="text-muted" style="cursor:pointer">Excerpt</summary>
+        <div class="text-muted" style="white-space:pre-wrap;word-break:break-word">{{.}}</div>
+      </details>
+      {{end}}
+    </div>
+    <div class="d-flex flex-wrap gap-2 align-items-start">
+      <div class="btn-group btn-group-sm" role="group" aria-label="Should this rule match">
+        <button type="button" class="btn btn-outline-secondary{{if $match}} active{{end}}"
+          {{if not $match}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit" hx-vals='{"field":"verdict"}'{{end}}
+          hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML">Should match</button>
+        <button type="button" class="btn btn-outline-secondary{{if not $match}} active{{end}}"
+          {{if $match}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit" hx-vals='{"field":"verdict"}'{{end}}
+          hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML">Should not</button>
+      </div>
+      <div class="btn-group btn-group-sm" role="group" aria-label="Did the rule get it right">
+        <button type="button" class="btn btn-outline-secondary{{if not .Missed}} active{{end}}"
+          {{if .Missed}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit" hx-vals='{"field":"missed"}'{{end}}
+          hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML">Rule right</button>
+        <button type="button" class="btn btn-outline-warning{{if .Missed}} active{{end}}"
+          {{if not .Missed}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit" hx-vals='{"field":"missed"}'{{end}}
+          hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML">Rule wrong</button>
+      </div>
+      <button type="button" class="btn btn-outline-danger btn-sm"
+        hx-post="/fragments/prompts/{{.PromptID}}/examples/delete"
+        hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML"
+        hx-confirm="Delete this example?">Delete</button>
+    </div>
+  </div>
+</li>
+{{end}}
