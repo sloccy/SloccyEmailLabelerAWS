@@ -739,13 +739,12 @@ func FetchEmailsOlderThan(ctx context.Context, svc *Client, days int, label stri
 	before := time.Now().UTC().AddDate(0, 0, -days)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "before:%s", before.Format("2006/01/02"))
+	// Quoted: unquoted, a name with a space splits into a label and a search word.
 	if label != "" {
-		sb.WriteString(" label:")
-		sb.WriteString(label)
+		fmt.Fprintf(&sb, ` label:"%s"`, label)
 	}
 	for _, ex := range excludeLabels {
-		sb.WriteString(" -label:")
-		sb.WriteString(ex)
+		fmt.Fprintf(&sb, ` -label:"%s"`, ex)
 	}
 	return paginateMessageIDs(ctx, svc, sb.String(), PageSize, maxPages)
 }

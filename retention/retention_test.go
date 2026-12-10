@@ -286,7 +286,7 @@ func TestCleanupAppliesAllAccountsLabelRule(t *testing.T) {
 	var queried atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("/messages", func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Query().Get("q"), "label:promo") {
+		if strings.Contains(r.URL.Query().Get("q"), `label:"promo"`) {
 			queried.Store(true)
 		}
 		writeJSON(t, w, map[string]any{"messages": []any{}})

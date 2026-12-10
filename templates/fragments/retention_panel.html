@@ -28,9 +28,10 @@
               {{if .GlobalEnabled}}checked{{end}}
               onchange="retentionGlobalToggle(this)">
           </div>
-          <input type="number" class="form-control form-control-sm" name="value" id="rg-value" min="1" step="1" placeholder="1" style="width:70px;text-align:right;" value="{{.GlobalValue}}"{{if not .GlobalEnabled}} disabled{{end}}>
-          <select name="unit" id="rg-unit" class="form-select form-select-sm" style="width:90px;"{{if not .GlobalEnabled}} disabled{{end}}>
+          <input type="number" class="form-control form-control-sm" name="value" id="rg-value" min="1" step="1" required placeholder="e.g. 3" style="width:70px;text-align:right;" value="{{.GlobalValue}}"{{if not .GlobalEnabled}} disabled{{end}}>
+          <select name="unit" id="rg-unit" class="form-select form-select-sm" style="width:105px;"{{if not .GlobalEnabled}} disabled{{end}}>
             <option value="days"{{if eq .GlobalUnit "days"}} selected{{end}}>days</option>
+            <option value="months"{{if eq .GlobalUnit "months"}} selected{{end}}>months</option>
             <option value="years"{{if eq .GlobalUnit "years"}} selected{{end}}>years</option>
           </select>
         </div>
@@ -63,7 +64,7 @@
           class="d-flex gap-2 align-items-end flex-wrap">
       <div class="mb-0 flex-grow-1" style="min-width:180px;">
         <label class="form-label">Gmail label</label>
-        <select name="label_name" class="form-select form-select-sm">
+        <select name="label_name" class="form-select form-select-sm" required>
           <option value="">Select a label…</option>
           {{range .AvailableLabelsForExemption}}
           <option value="{{.}}">{{.}}</option>
@@ -95,7 +96,7 @@
           class="d-flex gap-2 align-items-end flex-wrap">
       <div class="flex-grow-1" style="min-width:180px;">
         <label class="form-label">Gmail label</label>
-        <select name="label_name" class="form-select form-select-sm">
+        <select name="label_name" class="form-select form-select-sm" required>
           <option value="">Select a label…</option>
           {{range .AvailableLabelsForRules}}
           <option value="{{.}}">{{.}}</option>
@@ -104,12 +105,13 @@
       </div>
       <div style="width:80px;">
         <label class="form-label">Delete after</label>
-        <input type="number" class="form-control form-control-sm" name="value" min="1" step="1" placeholder="1">
+        <input type="number" class="form-control form-control-sm" name="value" min="1" step="1" placeholder="e.g. 3" required>
       </div>
-      <div style="width:100px;">
+      <div style="width:105px;">
         <label class="form-label">&nbsp;</label>
         <select name="unit" class="form-select form-select-sm">
           <option value="days">days</option>
+          <option value="months">months</option>
           <option value="years">years</option>
         </select>
       </div>

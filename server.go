@@ -10,6 +10,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -41,8 +42,6 @@ import (
 //go:embed static
 var staticFS embed.FS
 
-const retentionUnitYears = "years"
-
 // scanCadenceLabel is the human-readable schedule shown in the UI (sidebar + dashboard).
 // The catch-up scan runs on a fixed daily 2 AM ET schedule (see ScanSchedule in
 // template.yaml) — off-peak, so its flex-tier Bedrock traffic doesn't compete with
@@ -58,6 +57,7 @@ const (
 	jsonKeyType                   = "type"
 	jsonKeyText                   = "text"
 	toastTypeSuccess              = "success"
+	toastTypeError                = "error"
 	encodingGzip                  = "gzip"
 	headerAcceptEncoding          = "Accept-Encoding"
 )
@@ -345,11 +345,24 @@ func (s *server) render(w http.ResponseWriter, name string, data any) {
 	}
 }
 
+// fragmentResponse renders a fragment, showing toast as a success message if non-empty.
 func (s *server) fragmentResponse(w http.ResponseWriter, name string, data any, toast string) {
 	if toast != "" {
-		setHxTrigger(w, map[string]any{triggerShowToast: toast})
+		setToast(w, toast, toastTypeSuccess)
 	}
 	s.render(w, name, data)
+}
+
+// errorResponse is fragmentResponse for something that didn't work.
+func (s *server) errorResponse(w http.ResponseWriter, name string, data any, toast string) {
+	setToast(w, toast, toastTypeError)
+	s.render(w, name, data)
+}
+
+// setToast queues a message for app.js's showToast listener, which needs an object: htmx
+// delivers a bare string as {value}, which the listener ignores.
+func setToast(w http.ResponseWriter, message, kind string) {
+	setHxTrigger(w, map[string]any{triggerShowToast: map[string]any{toastKeyMessage: message, jsonKeyType: kind}})
 }
 
 func setHxTrigger(w http.ResponseWriter, triggers map[string]any) {
@@ -548,7 +561,7 @@ func (s *server) handleCreatePrompt(w http.ResponseWriter, r *http.Request) {
 
 	f := promptFieldsFromForm(r)
 	if f.Name == "" {
-		s.fragmentResponse(w, "prompts_list.html", nil, "Name is required")
+		s.errorResponse(w, "prompts_list.html", nil, "Name is required")
 		return
 	}
 
@@ -567,7 +580,7 @@ func (s *server) handleCreatePrompt(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		slog.Error("create prompt", "err", err)
-		s.fragmentResponse(w, "prompts_list.html", nil, "Failed to create rule")
+		s.errorResponse(w, "prompts_list.html", nil, "Failed to create rule")
 		return
 	}
 
@@ -1378,12 +1391,8 @@ func (s *server) buildRetentionData(ctx context.Context, accountID int64) retent
 	if err == nil && ret.GlobalDays.Valid {
 		data.GlobalEnabled = true
 		gd := ret.GlobalDays.Int64
-		if gd >= 365 && gd%365 == 0 {
-			data.GlobalUnit = retentionUnitYears
-			data.GlobalValue = strconv.FormatInt(gd/365, 10)
-		} else {
-			data.GlobalValue = strconv.FormatInt(gd, 10)
-		}
+		value, unit := splitDays(gd)
+		data.GlobalValue, data.GlobalUnit = strconv.FormatInt(value, 10), unit
 	}
 
 	data.Exemptions, _ = s.store.GetLabelExemptions(ctx, accountID)
@@ -1409,15 +1418,11 @@ func (s *server) renderRetentionPanel(w http.ResponseWriter, ctx context.Context
 	s.fragmentResponse(w, "retention_panel.html", data, toast)
 }
 
-// daysFromForm parses the "value"/"unit" retention form fields into a day count, treating
-// unit=="years" as 365 days/year. Shared by the global- and label-retention handlers so the
-// years-to-days convention is defined once.
+// daysFromForm parses the "value"/"unit" retention form fields into a day count, which is
+// 0 if the value is missing or not a positive number.
 func daysFromForm(r *http.Request) int64 {
 	val, _ := strconv.ParseInt(r.FormValue("value"), 10, 64)
-	if r.FormValue("unit") == retentionUnitYears {
-		return val * 365
-	}
-	return val
+	return max(val, 0) * unitDays(r.FormValue("unit"))
 }
 
 func (s *server) handleGetRetention(w http.ResponseWriter, r *http.Request) {
@@ -1425,20 +1430,36 @@ func (s *server) handleGetRetention(w http.ResponseWriter, r *http.Request) {
 	s.renderRetentionPanel(w, r.Context(), id, "")
 }
 
+// renderRetentionResult re-renders the panel after a change, reporting whether it saved.
+func (s *server) renderRetentionResult(w http.ResponseWriter, ctx context.Context, accountID int64, err error, saved string) {
+	if err != nil {
+		slog.Error("save retention setting", "account_id", accountID, "err", err)
+		s.errorResponse(w, "retention_panel.html", s.buildRetentionDataWithGmail(ctx, accountID), "Not saved: "+err.Error())
+		return
+	}
+	s.renderRetentionPanel(w, ctx, accountID, saved)
+}
+
+var (
+	errNoDays  = errors.New("enter a number of 1 or more")
+	errNoLabel = errors.New("pick a label")
+)
+
 func (s *server) handleSetGlobalRetention(w http.ResponseWriter, r *http.Request) {
 	id := pathInt(r, "id")
 	ctx := r.Context()
 	_ = r.ParseForm()
 
-	if r.FormValue("enabled") == "1" {
-		days := daysFromForm(r)
-		if days > 0 {
-			_ = s.store.SetGlobalRetention(ctx, db.SetGlobalRetentionParams{AccountID: id, GlobalDays: sql.NullInt64{Int64: days, Valid: true}})
-		}
-	} else {
-		_ = s.store.ClearGlobalRetention(ctx, id)
+	var err error
+	switch days := daysFromForm(r); {
+	case r.FormValue("enabled") != "1":
+		err = s.store.ClearGlobalRetention(ctx, id)
+	case days == 0:
+		err = errNoDays
+	default:
+		err = s.store.SetGlobalRetention(ctx, db.SetGlobalRetentionParams{AccountID: id, GlobalDays: sql.NullInt64{Int64: days, Valid: true}})
 	}
-	s.renderRetentionPanel(w, ctx, id, "Saved")
+	s.renderRetentionResult(w, ctx, id, err, "Saved")
 }
 
 func (s *server) handleAddLabelRetention(w http.ResponseWriter, r *http.Request) {
@@ -1446,11 +1467,16 @@ func (s *server) handleAddLabelRetention(w http.ResponseWriter, r *http.Request)
 	ctx := r.Context()
 	_ = r.ParseForm()
 	label := strings.TrimSpace(r.FormValue("label_name"))
-	days := daysFromForm(r)
-	if label != "" && days > 0 {
-		_ = s.store.AddLabelRetention(ctx, db.AddLabelRetentionParams{AccountID: id, LabelName: label, Days: days})
+	var err error
+	switch days := daysFromForm(r); {
+	case label == "":
+		err = errNoLabel
+	case days == 0:
+		err = errNoDays
+	default:
+		err = s.store.AddLabelRetention(ctx, db.AddLabelRetentionParams{AccountID: id, LabelName: label, Days: days})
 	}
-	s.renderRetentionPanel(w, ctx, id, "Rule added")
+	s.renderRetentionResult(w, ctx, id, err, "Rule added")
 }
 
 func (s *server) handleDeleteLabelRetention(w http.ResponseWriter, r *http.Request) {
@@ -1466,10 +1492,11 @@ func (s *server) handleAddExemption(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	_ = r.ParseForm()
 	label := strings.TrimSpace(r.FormValue("label_name"))
+	err := errNoLabel
 	if label != "" {
-		_ = s.store.AddLabelExemption(ctx, db.AddLabelExemptionParams{AccountID: id, LabelName: label})
+		err = s.store.AddLabelExemption(ctx, db.AddLabelExemptionParams{AccountID: id, LabelName: label})
 	}
-	s.renderRetentionPanel(w, ctx, id, "Exemption added")
+	s.renderRetentionResult(w, ctx, id, err, "Exemption added")
 }
 
 func (s *server) handleDeleteExemption(w http.ResponseWriter, r *http.Request) {
@@ -1600,7 +1627,7 @@ func (s *server) handleOAuthExchange(w http.ResponseWriter, r *http.Request) {
 	rawURL := r.FormValue("url")
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		s.fragmentResponse(w, "accounts_list.html", nil, "Invalid URL")
+		s.errorResponse(w, "accounts_list.html", nil, "Invalid URL")
 		return
 	}
 	code := parsed.Query().Get("code")
@@ -1614,14 +1641,14 @@ func (s *server) handleOAuthExchange(w http.ResponseWriter, r *http.Request) {
 	s.oauthMu.Unlock()
 
 	if !ok || time.Now().After(pending.expires) {
-		s.fragmentResponse(w, "accounts_list.html", nil, "OAuth state expired — try again")
+		s.errorResponse(w, "accounts_list.html", nil, "OAuth state expired — try again")
 		return
 	}
 
 	emailAddr, credJSON, err := s.auth.ExchangeCode(ctx, code, pending.verifier)
 	if err != nil {
 		slog.Error("oauth exchange", "err", err)
-		s.fragmentResponse(w, "accounts_list.html", nil, "OAuth failed: "+err.Error())
+		s.errorResponse(w, "accounts_list.html", nil, "OAuth failed: "+err.Error())
 		return
 	}
 

@@ -142,9 +142,12 @@ func TestFmtretention(t *testing.T) {
 	}{
 		{1, "1 day"},
 		{2, "2 days"},
-		{30, "30 days"},
+		{30, "1 month"},
+		{45, "45 days"},
 		{365, "1 year"},
 		{730, "2 years"},
+		{360, "12 months"},
+		{90, "3 months"},
 		{364, "364 days"},
 		{366, "366 days"}, // not divisible by 365
 	}

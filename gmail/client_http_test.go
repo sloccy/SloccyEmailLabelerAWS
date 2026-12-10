@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -447,5 +448,24 @@ func TestPaginateMessageIDs_MaxPages(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Errorf("expected exactly 2 page requests (maxPages=2), got %d", calls.Load())
+	}
+}
+
+func TestFetchEmailsOlderThanQuotesLabels(t *testing.T) {
+	var q string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q = r.URL.Query().Get("q")
+		writeJSON(w, apiListMessagesResponse{})
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := FetchEmailsOlderThan(t.Context(), newTestClient(t, srv), 30, "Shipping Updates", []string{"Never Delete Me"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`label:"Shipping Updates"`, `-label:"Never Delete Me"`} {
+		if !strings.Contains(q, want) {
+			t.Errorf("query %q lacks %q", q, want)
+		}
 	}
 }

@@ -91,17 +91,43 @@ func fmtdateStacked(ts string) stackedDate {
 }
 
 func fmtretention(days int64) string {
-	if days >= 365 && days%365 == 0 {
-		y := days / 365
-		if y == 1 {
-			return "1 year"
+	value, unit := splitDays(days)
+	if value == 1 {
+		unit = strings.TrimSuffix(unit, "s")
+	}
+	return fmt.Sprintf("%d %s", value, unit)
+}
+
+// The units a retention age can be entered in. A month is a flat 30 days and a year 365:
+// the age is only ever compared against a cutoff date.
+const (
+	unitNameDays   = "days"
+	unitNameMonths = "months"
+	unitNameYears  = "years"
+
+	daysPerMonth = 30
+	daysPerYear  = 365
+)
+
+func unitDays(unit string) int64 {
+	switch unit {
+	case unitNameYears:
+		return daysPerYear
+	case unitNameMonths:
+		return daysPerMonth
+	default:
+		return 1
+	}
+}
+
+// splitDays expresses a day count in the largest unit that holds it exactly.
+func splitDays(days int64) (value int64, unit string) {
+	for _, u := range []string{unitNameYears, unitNameMonths} {
+		if per := unitDays(u); days >= per && days%per == 0 {
+			return days / per, u
 		}
-		return fmt.Sprintf("%d years", y)
 	}
-	if days == 1 {
-		return "1 day"
-	}
-	return fmt.Sprintf("%d days", days)
+	return days, unitNameDays
 }
 
 // loadTemplates parses all embedded templates.
