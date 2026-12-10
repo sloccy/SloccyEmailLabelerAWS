@@ -348,7 +348,7 @@ func (s *server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	now := time.Now().UTC()
 	// Midnight 29 days ago: today plus the 29 before it, so the totals cover exactly the
-	// days the daily-volume chart draws.
+	// days each dashboard card is labeled with.
 	since30d := time.Date(now.Year(), now.Month(), now.Day()-(statsDays-1), 0, 0, 0, 0, time.UTC)
 
 	// Five independent reads, no data dependency between them — fanned out rather than run
@@ -367,13 +367,12 @@ func (s *server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 
 	turnaround := db.TurnaroundFromStats(history)
-	stats := computeCategorizationStats(history, prompts, accounts, now)
+	stats := computeCategorizationStats(history, prompts, accounts)
 
 	data := map[string]any{
 		"AccountCount":   len(accounts),
 		"ActivePrompts":  len(prompts),
 		"Stats":          stats,
-		"DailyVolume":    buildDailyVolumeSVG(stats.PerDay),
 		"LabelBars":      buildLabelBarsSVG(stats.PerRule),
 		"Logs":           logs,
 		"ScanCadence":    scanCadenceLabel,

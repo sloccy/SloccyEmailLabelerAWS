@@ -203,11 +203,15 @@ h1,h2,h3,h4,h5,h6 { letter-spacing: -0.025em; }
 .chart-median { stroke: var(--om-primary); stroke-width: 2; }
 .chart-dot { fill: var(--om-primary); fill-opacity: 0.5; }
 .chart-bar { fill: var(--om-primary-70); }
-.chart-bar-muted { fill: var(--om-text-30); }
 .stat-list { list-style: none; padding: 0; margin: 0; font-size: 0.75rem; }
 .stat-list li { display: flex; justify-content: space-between; gap: 0.75rem; padding: 0.2rem 0; border-bottom: 1px solid var(--om-text-10); overflow-wrap: anywhere; }
 .stat-list li span:last-child { color: var(--om-text-60); white-space: nowrap; }
-.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1rem; }
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 2rem; }
+.stat-subtitle { font-size: 0.8125rem; font-weight: 500; color: var(--om-text-60); margin-bottom: 0.25rem; }
+.stat-table { width: 100%; font-size: 0.75rem; }
+.stat-table th, .stat-table td { padding: 0.35rem 0; border-bottom: 1px solid var(--om-text-10); vertical-align: top; text-align: left; }
+.stat-table th { font-weight: 600; padding-right: 1rem; max-width: 12rem; overflow-wrap: anywhere; }
+.stat-table td { color: var(--om-text-60); overflow-wrap: anywhere; }
 /* font-size is set inline per-chart in charts.go (emptyChartSVG), scaled so differently
    sized chart viewBoxes still render the placeholder text at the same on-screen size */
 .chart-empty { fill: var(--om-text-50); }

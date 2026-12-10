@@ -55,41 +55,49 @@
 </div>
 <div class="chart-row chart-row-even mb-4">
   <div class="chart-card">
-    <h6 class="section-title">Emails Per Day (30d)</h6>
-    <div class="chart-body">{{$.DailyVolume}}</div>
-  </div>
-  <div class="chart-card">
     <h6 class="section-title">Matches Per Rule (30d)</h6>
     <div class="chart-body">{{$.LabelBars}}</div>
   </div>
-</div>
-<div class="stat-grid mb-4">
-  <div class="chart-card">
-    <h6 class="section-title">Actions Taken (30d)</h6>
-    <ul class="stat-list">
-      {{range .Actions}}<li><span>{{.Name}}</span><span>{{.Count}}</span></li>{{end}}
-    </ul>
-  </div>
   <div class="chart-card">
     <h6 class="section-title">Top Senders Per Rule (30d)</h6>
-    <ul class="stat-list">
-      {{range .PerRule}}<li><span><strong>{{.Name}}</strong>{{range .TopSenders}}<br>{{.Name}} ({{.Count}}){{end}}</span></li>{{else}}<li><span>No rule matches yet</span></li>{{end}}
-    </ul>
+    <table class="stat-table">
+      <tbody>
+        {{range .PerRule}}
+        <tr>
+          <th scope="row">{{.Name}}</th>
+          <td>{{range $i, $s := .TopSenders}}{{if $i}}, {{end}}<span title="{{$s.Full}}">{{$s.Name}} ({{$s.Count}})</span>{{end}}</td>
+        </tr>
+        {{else}}
+        <tr><td>No rule matches yet</td></tr>
+        {{end}}
+      </tbody>
+    </table>
   </div>
-  <div class="chart-card">
-    <h6 class="section-title">Unused Rules (30d)</h6>
-    <ul class="stat-list">
-      {{range .DeadRules}}<li><span>{{.}}</span></li>{{else}}<li><span>Every active rule matched something</span></li>{{end}}
-    </ul>
+</div>
+<div class="chart-card mb-4">
+  <h6 class="section-title">Actions And Coverage (30d)</h6>
+  <div class="stat-grid">
+    <div>
+      <div class="stat-subtitle">Actions taken</div>
+      <ul class="stat-list">
+        {{range .Actions}}<li><span>{{.Name}}</span><span>{{.Count}}</span></li>{{end}}
+      </ul>
+    </div>
+    <div>
+      <div class="stat-subtitle">Unused rules</div>
+      <ul class="stat-list">
+        {{range .DeadRules}}<li><span>{{.}}</span></li>{{else}}<li><span>Every active rule matched something</span></li>{{end}}
+      </ul>
+    </div>
+    {{if gt (len .PerAccount) 1}}
+    <div>
+      <div class="stat-subtitle">Per account</div>
+      <ul class="stat-list">
+        {{range .PerAccount}}<li><span>{{.Email}}</span><span>{{.Emails}} emails, {{.MatchRate}} matched</span></li>{{end}}
+      </ul>
+    </div>
+    {{end}}
   </div>
-  {{if gt (len .PerAccount) 1}}
-  <div class="chart-card">
-    <h6 class="section-title">Per Account (30d)</h6>
-    <ul class="stat-list">
-      {{range .PerAccount}}<li><span>{{.Email}}</span><span>{{.Emails}} emails, {{.MatchRate}} matched</span></li>{{end}}
-    </ul>
-  </div>
-  {{end}}
 </div>
 {{end}}
 <h6 class="section-title">Recent Activity</h6>
