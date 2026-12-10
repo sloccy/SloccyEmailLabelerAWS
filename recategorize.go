@@ -284,13 +284,15 @@ func (s *server) recordReviews(ctx context.Context, promptByID map[int64]db.Prom
 	if err := s.store.DeletePromptExamples(ctx, remove); err != nil {
 		slog.Error("review: delete superseded examples", "err", err)
 	}
-	s.settleExampleChange(ctx, write, remove)
+	s.settleExampleChange(ctx, write, remove, nil)
 	return agreed, missed
 }
 
 // settleExampleChange brings the version counters and improve queue into step after the
-// rows in remove have been replaced by those in write.
-func (s *server) settleExampleChange(ctx context.Context, write, remove []db.PromptExample) {
+// rows in remove have been replaced by those in write. kept are rows for the same emails
+// that were already there and stay: they aren't counted again, but a correction one of
+// them still records isn't withdrawn.
+func (s *server) settleExampleChange(ctx context.Context, write, remove, kept []db.PromptExample) {
 	incrementVersionObservedFor(ctx, s.store, write, remove...)
 
 	// A correction that has been taken back no longer calls for improving the rule.
@@ -300,7 +302,7 @@ func (s *server) settleExampleChange(ctx context.Context, write, remove []db.Pro
 	}
 	stillMissed := make(map[ruleEmail]bool)
 	key := func(ex db.PromptExample) ruleEmail { return ruleEmail{ex.PromptID, ex.MessageID} }
-	for _, ex := range write {
+	for _, ex := range slices.Concat(write, kept) {
 		if ex.Missed {
 			stillMissed[key(ex)] = true
 		}
@@ -313,6 +315,47 @@ func (s *server) settleExampleChange(ctx context.Context, write, remove []db.Pro
 			}
 		}
 	}
+}
+
+// collapseDuplicates reduces one rule's rows to one per email, for data written before a
+// later review replaced an earlier one. The newest row's verdict stands; whether the rule
+// got it wrong is worked out from the oldest, which records what the model first said (see
+// supersede). keep is the surviving rows, of which rewritten need saving again; replaced is
+// every stored row that goes away or is overwritten.
+func collapseDuplicates(rows []db.PromptExample) (keep, rewritten, replaced []db.PromptExample) {
+	keep, older := newestPerMessage(rows)
+	oldest := make(map[string]db.PromptExample, len(older))
+	for _, ex := range older {
+		if cur, ok := oldest[ex.MessageID]; !ok || ex.ID < cur.ID {
+			oldest[ex.MessageID] = ex
+		}
+	}
+	replaced = older
+	for i, ex := range keep {
+		first, ok := oldest[ex.MessageID]
+		if !ok {
+			continue
+		}
+		original := (first.Verdict == db.VerdictConfirmedPositive) != first.Missed
+		missed := (ex.Verdict == db.VerdictConfirmedPositive) != original
+		if missed == ex.Missed {
+			continue
+		}
+		replaced = append(replaced, ex)
+		keep[i].Missed, keep[i].PromptVersionID = missed, first.PromptVersionID
+		rewritten = append(rewritten, keep[i])
+	}
+	return keep, rewritten, replaced
+}
+
+// otherRows drops from replaced the rows that were overwritten in place rather than
+// deleted: those whose key a rewritten row now holds.
+func otherRows(replaced, rewritten []db.PromptExample) []db.PromptExample {
+	over := make(map[int64]bool, len(rewritten))
+	for _, ex := range rewritten {
+		over[ex.ID] = true
+	}
+	return slices.DeleteFunc(slices.Clone(replaced), func(ex db.PromptExample) bool { return over[ex.ID] })
 }
 
 // editExample returns ex with one of its two facts flipped, for the examples pop-up.

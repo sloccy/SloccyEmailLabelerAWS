@@ -92,3 +92,32 @@ func TestEditExample(t *testing.T) {
 		t.Error("an unknown field should be rejected")
 	}
 }
+
+func TestCollapseDuplicates(t *testing.T) {
+	const pos, neg = db.VerdictConfirmedPositive, db.VerdictConfirmedNegative
+	ex := func(id int64, mid, verdict string, missed bool) db.PromptExample {
+		return db.PromptExample{ID: id, AccountID: 1, MessageID: mid, Verdict: verdict, Missed: missed, PromptVersionID: id}
+	}
+	// a: removed then re-added, so the model was right all along.
+	// b: removed, re-added, confirmed: the newest row already says so.
+	// c: a single row.
+	keep, rewritten, replaced := collapseDuplicates([]db.PromptExample{
+		ex(5, "b", pos, false), ex(2, "a", pos, true), ex(4, "b", pos, true),
+		ex(1, "a", neg, true), ex(3, "b", neg, true), ex(6, "c", neg, true),
+	})
+	if len(keep) != 3 {
+		t.Fatalf("keep = %+v", keep)
+	}
+	for _, k := range keep {
+		if wantMissed := k.MessageID == "c"; k.Missed != wantMissed {
+			t.Errorf("%s: missed = %v", k.MessageID, k.Missed)
+		}
+	}
+	if len(rewritten) != 1 || rewritten[0].ID != 2 || rewritten[0].PromptVersionID != 1 {
+		t.Errorf("rewritten = %+v", rewritten)
+	}
+	// Three older rows, plus the old form of the rewritten one.
+	if len(replaced) != 4 || len(otherRows(replaced, rewritten)) != 3 {
+		t.Errorf("replaced = %+v", replaced)
+	}
+}

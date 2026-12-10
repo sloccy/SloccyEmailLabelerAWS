@@ -249,22 +249,35 @@ func gatherRawExamples(ctx context.Context, store *db.Store, promptID int64) []d
 	// query order (each already newest-first) and keeping only each message's
 	// first-encountered survivor preserves that newest-first ordering in the output without
 	// a second sort.
-	newestID := make(map[string]int64, len(all))
-	for _, ex := range all {
-		if cur, ok := newestID[ex.MessageID]; !ok || ex.ID > cur {
-			newestID[ex.MessageID] = ex.ID
+	survivors, _ := newestPerMessage(all)
+	return survivors
+}
+
+// newestPerMessage splits rows into the one that counts for each email, the newest by ID,
+// and the older ones it supersedes. Both keep the order they came in.
+func newestPerMessage(rows []db.PromptExample) (keep, older []db.PromptExample) {
+	type email struct {
+		accountID int64
+		messageID string
+	}
+	key := func(ex db.PromptExample) email { return email{ex.AccountID, ex.MessageID} }
+	newest := make(map[email]int64, len(rows))
+	for _, ex := range rows {
+		if cur, ok := newest[key(ex)]; !ok || ex.ID > cur {
+			newest[key(ex)] = ex.ID
 		}
 	}
-	survivors := make([]db.PromptExample, 0, len(all))
-	seen := make(map[string]bool, len(all))
-	for _, ex := range all {
-		if newestID[ex.MessageID] != ex.ID || seen[ex.MessageID] {
+	keep = make([]db.PromptExample, 0, len(rows))
+	seen := make(map[email]bool, len(rows))
+	for _, ex := range rows {
+		if newest[key(ex)] != ex.ID || seen[key(ex)] {
+			older = append(older, ex)
 			continue
 		}
-		seen[ex.MessageID] = true
-		survivors = append(survivors, ex)
+		seen[key(ex)] = true
+		keep = append(keep, ex)
 	}
-	return survivors
+	return keep, older
 }
 
 // borrowNegatives picks up to budget "should not match" examples for p out of the emails

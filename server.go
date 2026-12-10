@@ -720,10 +720,40 @@ func (s *server) handlePromptExamples(w http.ResponseWriter, r *http.Request) {
 		}
 		view.Rows = append(view.Rows, examples...)
 	}
+	// Opening the pop-up is also what cleans up emails recorded more than once.
+	keep, rewritten, replaced := collapseDuplicates(view.Rows)
+	view.Rows = keep
+	if len(replaced) > 0 {
+		if err := s.saveCollapsed(ctx, rewritten, otherRows(replaced, rewritten)); err != nil {
+			slog.Error("collapse duplicate examples", "prompt_id", id, "err", err)
+		} else {
+			s.settleExampleChange(ctx, rewritten, replaced, keep)
+			examplesChanged(w, id)
+		}
+	}
 	slices.SortStableFunc(view.Rows, func(a, b db.PromptExample) int {
 		return cmp.Or(cmp.Compare(b.CreatedAt, a.CreatedAt), cmp.Compare(b.ID, a.ID))
 	})
 	s.fragmentResponse(w, "prompt_examples_modal.html", view, "")
+}
+
+func (s *server) saveCollapsed(ctx context.Context, rewritten, deleted []db.PromptExample) error {
+	for _, ex := range rewritten {
+		if err := s.store.PutPromptExample(ctx, ex); err != nil {
+			return err
+		}
+	}
+	return s.store.DeletePromptExamples(ctx, deleted)
+}
+
+// otherCopies returns any other rows the rule holds for ex's email, so that an edit or
+// delete applies to the email rather than to one record of it.
+func (s *server) otherCopies(ctx context.Context, ex db.PromptExample) []db.PromptExample {
+	rows, err := s.store.ListExamplesForMessages(ctx, []int64{ex.PromptID}, ex.AccountID, []string{ex.MessageID})
+	if err != nil {
+		slog.Error("find example copies", "prompt_id", ex.PromptID, "err", err)
+	}
+	return slices.DeleteFunc(rows[ex.MessageID], func(r db.PromptExample) bool { return r.ID == ex.ID })
 }
 
 // requestedExample loads the example a pop-up row's hidden fields identify, writing the
@@ -759,18 +789,21 @@ func (s *server) handleEditPromptExample(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "unknown field", http.StatusBadRequest)
 		return
 	}
+	copies := s.otherCopies(ctx, old)
 	// Write before deleting, so a failure can't lose the example.
 	if err := s.store.PutPromptExample(ctx, edited); err != nil {
 		slog.Error("edit prompt example", "prompt_id", old.PromptID, "err", err)
 		http.Error(w, "save failed", http.StatusInternalServerError)
 		return
 	}
+	gone := copies
 	if edited.Verdict != old.Verdict {
-		if err := s.store.DeletePromptExamples(ctx, []db.PromptExample{old}); err != nil {
-			slog.Error("edit prompt example: delete old row", "prompt_id", old.PromptID, "err", err)
-		}
+		gone = append(slices.Clone(copies), old)
 	}
-	s.settleExampleChange(ctx, []db.PromptExample{edited}, []db.PromptExample{old})
+	if err := s.store.DeletePromptExamples(ctx, gone); err != nil {
+		slog.Error("edit prompt example: delete old rows", "prompt_id", old.PromptID, "err", err)
+	}
+	s.settleExampleChange(ctx, []db.PromptExample{edited}, append(copies, old), nil)
 	examplesChanged(w, old.PromptID)
 	s.render(w, "example_row", edited)
 }
@@ -781,12 +814,13 @@ func (s *server) handleDeletePromptExample(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	if err := s.store.DeletePromptExamples(ctx, []db.PromptExample{ex}); err != nil {
+	rows := append(s.otherCopies(ctx, ex), ex)
+	if err := s.store.DeletePromptExamples(ctx, rows); err != nil {
 		slog.Error("delete prompt example", "prompt_id", ex.PromptID, "err", err)
 		http.Error(w, "delete failed", http.StatusInternalServerError)
 		return
 	}
-	s.settleExampleChange(ctx, nil, []db.PromptExample{ex})
+	s.settleExampleChange(ctx, nil, rows, nil)
 	examplesChanged(w, ex.PromptID)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8") // empty body removes the row
 }
