@@ -346,26 +346,35 @@ func setHxTrigger(w http.ResponseWriter, triggers map[string]any) {
 
 func (s *server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	since30d := time.Now().AddDate(0, 0, -30)
+	now := time.Now().UTC()
+	// Midnight 29 days ago: today plus the 29 before it, so the totals cover exactly the
+	// days the daily-volume chart draws.
+	since30d := time.Date(now.Year(), now.Month(), now.Day()-(statsDays-1), 0, 0, 0, 0, time.UTC)
 
 	// Five independent reads, no data dependency between them — fanned out rather than run
 	// serially, since this is the page users hit first and refreshDashboard re-triggers it.
 	var accounts []db.ListAccountsSafeRow
-	var activePrompts int64
+	var prompts []db.Prompt
 	var logs []db.Log
-	var turnaround []db.TurnaroundSample
+	var history []db.HistoryStatRow
 	var timeoutCount int64
 	var wg sync.WaitGroup
 	wg.Go(func() { accounts, _ = s.store.ListAccountsSafe(ctx) })
-	wg.Go(func() { activePrompts, _ = s.store.CountActivePrompts(ctx) })
+	wg.Go(func() { prompts, _ = s.store.ListActivePrompts(ctx) })
 	wg.Go(func() { logs, _ = s.store.GetLogs(ctx, 100) })
-	wg.Go(func() { turnaround, _ = s.store.GetTurnaroundSamples(ctx, since30d) })
+	wg.Go(func() { history, _ = s.store.GetHistoryStats(ctx, since30d) })
 	wg.Go(func() { timeoutCount, _ = s.store.CountLogsByLevel(ctx, llm.LogLevelTimeout, since30d) })
 	wg.Wait()
 
+	turnaround := db.TurnaroundFromStats(history)
+	stats := computeCategorizationStats(history, prompts, accounts, now)
+
 	data := map[string]any{
 		"AccountCount":   len(accounts),
-		"ActivePrompts":  activePrompts,
+		"ActivePrompts":  len(prompts),
+		"Stats":          stats,
+		"DailyVolume":    buildDailyVolumeSVG(stats.PerDay),
+		"LabelBars":      buildLabelBarsSVG(stats.PerRule),
 		"Logs":           logs,
 		"ScanCadence":    scanCadenceLabel,
 		"TimeoutCount":   timeoutCount,

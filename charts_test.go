@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sloccy/ollamail-aws/db"
 )
@@ -75,5 +76,34 @@ func TestBuildLatencyScatterSVGPlotsRawSamples(t *testing.T) {
 	}
 	if got := strings.Count(svg, `class="chart-dot"`); got != len(samples) {
 		t.Errorf("got %d chart-dot circles, want %d: %s", got, len(samples), svg)
+	}
+}
+
+func TestBuildDailyVolumeSVG(t *testing.T) {
+	day := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	if svg := string(buildDailyVolumeSVG([]DayVolume{{Day: day}})); !strings.Contains(svg, "No emails processed yet") {
+		t.Errorf("expected empty state, got %s", svg)
+	}
+	svg := string(buildDailyVolumeSVG([]DayVolume{{Day: day, Matched: 2, Unmatched: 1}}))
+	if !strings.Contains(svg, `class="chart-bar"`) || !strings.Contains(svg, `class="chart-bar-muted"`) {
+		t.Errorf("expected both bar segments, got %s", svg)
+	}
+}
+
+func TestBuildLabelBarsSVG(t *testing.T) {
+	if svg := string(buildLabelBarsSVG(nil)); !strings.Contains(svg, "No rule matches yet") {
+		t.Errorf("expected empty state, got %s", svg)
+	}
+	rules := make([]RuleStat, 1, labelMaxBars+3)
+	rules[0] = RuleStat{Name: "<b>", Count: 20}
+	for range labelMaxBars + 2 {
+		rules = append(rules, RuleStat{Name: "r", Count: 1})
+	}
+	svg := string(buildLabelBarsSVG(rules))
+	if strings.Contains(svg, "<b>") {
+		t.Errorf("rule name not escaped: %s", svg)
+	}
+	if got := strings.Count(svg, "<rect"); got != labelMaxBars || !strings.Contains(svg, ">other<") {
+		t.Errorf("got %d bars, want %d with an other row: %s", got, labelMaxBars, svg)
 	}
 }

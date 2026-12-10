@@ -320,3 +320,97 @@ func buildLatencyScatterSVG(samples []db.TurnaroundSample) template.HTML {
 	b.WriteString(`</svg>`)
 	return template.HTML(b.String()) //nolint:gosec // b only ever contains our own static markup plus %d/%.1f/date-formatted values, never free-form text
 }
+
+const (
+	volumeChartWidth = 360 // the volume and label charts share a 1fr:1fr row
+	labelRowHeight   = 16
+	labelGutter      = 110 // room for rule names left of the bars
+	labelMaxRunes    = 22
+	labelMaxBars     = 12
+)
+
+// buildDailyVolumeSVG renders one stacked bar per day: emails that matched a rule, topped
+// by those that matched none.
+func buildDailyVolumeSVG(days []DayVolume) template.HTML {
+	maxTotal := 0
+	for _, d := range days {
+		maxTotal = max(maxTotal, d.Matched+d.Unmatched)
+	}
+	if maxTotal == 0 {
+		return emptyChartSVG(volumeChartWidth, "No emails processed yet")
+	}
+	step := max(niceNum(float64(maxTotal)/4, false), 1) // whole emails only
+	niceMax := math.Ceil(float64(maxTotal)/step) * step
+
+	const plotLeft, plotRight = 30, volumeChartWidth - chartPadR
+	plotBottom := float64(chartHeight - chartPadB)
+	plotH := plotBottom - chartPadT
+	slot := float64(plotRight-plotLeft) / float64(len(days))
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `<svg viewBox="0 0 %d %d" class="chart-svg" role="img" aria-label="Emails processed per day, matched and unmatched">`, volumeChartWidth, chartHeight)
+	for v := 0.0; v <= niceMax+step/2; v += step {
+		y := plotBottom - (v/niceMax)*plotH
+		fmt.Fprintf(&b, `<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" class="chart-gridline"/>`, plotLeft, y, plotRight, y)
+		fmt.Fprintf(&b, `<text x="%d" y="%.1f" class="chart-axis-label" text-anchor="end">%.0f</text>`, plotLeft-4, y, v)
+	}
+	for i, d := range days {
+		x := plotLeft + float64(i)*slot
+		y := plotBottom
+		for _, seg := range []struct {
+			n           int
+			class, what string
+		}{{d.Matched, "chart-bar", "matched"}, {d.Unmatched, "chart-bar-muted", "no match"}} {
+			if seg.n == 0 {
+				continue
+			}
+			h := float64(seg.n) / niceMax * plotH
+			y -= h
+			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" class="%s"><title>%s: %d %s</title></rect>`,
+				x+1, y, slot-2, h, seg.class, d.Day.Format("Jan 2"), seg.n, seg.what)
+		}
+	}
+	fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-axis-label" text-anchor="start">%s</text>`, plotLeft, chartHeight-8, days[0].Day.Format("Jan 2"))
+	fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-axis-label" text-anchor="end">%s</text>`, plotRight, chartHeight-8, days[len(days)-1].Day.Format("Jan 2"))
+	b.WriteString(`</svg>`)
+	return template.HTML(b.String()) //nolint:gosec // our own static markup plus numbers and formatted dates
+}
+
+// buildLabelBarsSVG renders a horizontal bar per rule, largest first, with everything past
+// labelMaxBars summed into "other". rules must already be sorted by count.
+func buildLabelBarsSVG(rules []RuleStat) template.HTML {
+	if len(rules) == 0 {
+		return emptyChartSVG(volumeChartWidth, "No rule matches yet")
+	}
+	if len(rules) > labelMaxBars {
+		other := RuleStat{Name: "other"}
+		for _, r := range rules[labelMaxBars-1:] {
+			other.Count += r.Count
+		}
+		rules = append(slices.Clone(rules[:labelMaxBars-1]), other)
+	}
+	maxCount := 0
+	for _, r := range rules {
+		maxCount = max(maxCount, r.Count)
+	}
+
+	const barRight = volumeChartWidth - 36 // leaves room for the count
+	height := len(rules)*labelRowHeight + 8
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `<svg viewBox="0 0 %d %d" class="chart-svg" role="img" aria-label="Emails per rule">`, volumeChartWidth, height)
+	for i, r := range rules {
+		y := 4 + i*labelRowHeight
+		w := float64(r.Count) / float64(maxCount) * float64(barRight-labelGutter)
+		name := []rune(r.Name)
+		if len(name) > labelMaxRunes {
+			name = append(name[:labelMaxRunes-1], '…')
+		}
+		fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-axis-label" text-anchor="end">%s<title>%s</title></text>`,
+			labelGutter-6, y+labelRowHeight/2, template.HTMLEscapeString(string(name)), template.HTMLEscapeString(r.Name))
+		fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%.1f" height="%d" class="chart-bar"/>`, labelGutter, y+3, w, labelRowHeight-6)
+		fmt.Fprintf(&b, `<text x="%.1f" y="%d" class="chart-axis-label" text-anchor="start">%d</text>`, labelGutter+w+4, y+labelRowHeight/2, r.Count)
+	}
+	b.WriteString(`</svg>`)
+	return template.HTML(b.String()) //nolint:gosec // rule names are HTML-escaped above; the rest is static markup and numbers
+}

@@ -324,7 +324,7 @@ func (s *Store) queryAll(ctx context.Context, input *dynamodb.QueryInput) ([]map
 type queryOpt func(*dynamodb.QueryInput)
 
 // withProjection limits a queryPartition call to the given comma-separated attribute list.
-// None of the current call sites project a reserved word (contrast GetTurnaroundSamples'
+// None of the current call sites project a reserved word (contrast GetHistoryStats'
 // "ts" alias, which needs the extra SK >= :since key condition queryPartition doesn't
 // support) — add an ExpressionAttributeNames param here if a future one does.
 func withProjection(expr string) queryOpt {
@@ -1362,14 +1362,6 @@ func (s *Store) MaxPromptSortOrder(ctx context.Context) (int64, error) {
 	return maxOrder, nil
 }
 
-func (s *Store) CountActivePrompts(ctx context.Context) (int64, error) {
-	all, err := s.ListActivePrompts(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return int64(len(all)), nil
-}
-
 // ReorderPrompts updates sort_order for each prompt ID in order.
 func (s *Store) ReorderPrompts(ctx context.Context, ids []int64) error {
 	// TransactWriteItems caps at 100 items per call, so batch in chunks of that size instead
@@ -1673,10 +1665,44 @@ type TurnaroundSample struct {
 	DurationMs int64
 }
 
-// GetTurnaroundSamples returns latency samples recorded since the given time, one per
-// email. A single email can produce multiple history rows (one per matched rule, all
-// carrying the same LLM latency), so rows are deduped by MessageID.
-func (s *Store) GetTurnaroundSamples(ctx context.Context, since time.Time) ([]TurnaroundSample, error) {
+// HistoryStatRow is the slice of a history row the dashboard's statistics are built from.
+// An email matching several rules has one row per rule.
+type HistoryStatRow struct {
+	Timestamp  string
+	MessageID  string
+	AccountID  int64
+	PromptID   *int64 // nil when no rule matched
+	PromptName string
+	LabelName  string
+	Sender     string
+	Actions    string
+	DurationMs int64
+}
+
+// TurnaroundFromStats reduces history rows to one latency sample per email: a single email
+// can produce multiple rows, all carrying the same LLM latency. Rows without a latency
+// (manual recategorizations) are skipped.
+func TurnaroundFromStats(rows []HistoryStatRow) []TurnaroundSample {
+	seen := make(map[string]bool)
+	var samples []TurnaroundSample
+	for _, r := range rows {
+		if r.DurationMs <= 0 {
+			continue
+		}
+		if r.MessageID != "" {
+			if seen[r.MessageID] {
+				continue
+			}
+			seen[r.MessageID] = true
+		}
+		samples = append(samples, TurnaroundSample{Timestamp: r.Timestamp, DurationMs: r.DurationMs})
+	}
+	return samples
+}
+
+// GetHistoryStats returns every history row recorded since the given time, across all
+// accounts, in no particular order.
+func (s *Store) GetHistoryStats(ctx context.Context, since time.Time) ([]HistoryStatRow, error) {
 	accs, err := s.listAccounts(ctx)
 	if err != nil {
 		return nil, err
@@ -1686,15 +1712,14 @@ func (s *Store) GetTurnaroundSamples(ctx context.Context, since time.Time) ([]Tu
 	// partition.
 	sinceKey := tsKey(since.UTC().Format(tsLayout), 0)
 
-	seen := make(map[string]bool)
-	var samples []TurnaroundSample
+	var stats []HistoryStatRow
 	// One independent Query per account — fanned out rather than run serially, guarded by
-	// mu since seen/samples are shared across the goroutines.
+	// mu since stats is shared across the goroutines.
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, acc := range accs {
 		wg.Go(func() {
-			// Projected to the three attributes actually read below — a history item also
+			// Projected to the attributes actually read below — a history item also
 			// carries llmResponse (GetHistoryFiltered strips that same field as too large
 			// to ship), so an unprojected read here pulls and discards it for every row in
 			// the window, for every account, on every dashboard render.
@@ -1705,7 +1730,7 @@ func (s *Store) GetTurnaroundSamples(ctx context.Context, since time.Time) ([]Tu
 					exprPK:   sv(pkHistory(acc.ID)),
 					":since": sv(sinceKey),
 				},
-				ProjectionExpression: aws.String("#ts, durationMs, " + attrMessageID),
+				ProjectionExpression: aws.String("#ts, durationMs, promptId, promptName, labelName, sender, actions, " + attrMessageID),
 				ExpressionAttributeNames: map[string]string{
 					"#ts": "ts",
 				},
@@ -1716,25 +1741,25 @@ func (s *Store) GetTurnaroundSamples(ctx context.Context, since time.Time) ([]Tu
 			mu.Lock()
 			defer mu.Unlock()
 			for _, it := range items {
-				dur := getInt64(it, "durationMs")
-				if dur <= 0 {
-					continue
-				}
-				if msgID := getStr(it, "messageId"); msgID != "" {
-					if seen[msgID] {
-						continue
-					}
-					seen[msgID] = true
-				}
-				samples = append(samples, TurnaroundSample{
+				row := HistoryStatRow{
 					Timestamp:  getStr(it, "ts"),
-					DurationMs: dur,
-				})
+					MessageID:  getStr(it, "messageId"),
+					AccountID:  acc.ID,
+					PromptName: getStr(it, "promptName"),
+					LabelName:  getStr(it, "labelName"),
+					Sender:     getStr(it, "sender"),
+					Actions:    getStr(it, "actions"),
+					DurationMs: getInt64(it, "durationMs"),
+				}
+				if pid := getNullInt64(it, "promptId"); pid.Valid {
+					row.PromptID = new(pid.Int64)
+				}
+				stats = append(stats, row)
 			}
 		})
 	}
 	wg.Wait()
-	return samples, nil
+	return stats, nil
 }
 
 // DeleteHistoryByAccount deletes every history row for one account.

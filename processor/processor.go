@@ -30,6 +30,15 @@ func labelNamePtr(name string) *string {
 	return &name
 }
 
+// The action descriptions ModifyForPrompt returns. History rows store them (", "-joined),
+// and the dashboard counts them.
+const (
+	ActionPhraseSpam     = "sent to spam"
+	ActionPhraseTrash    = "trashed"
+	ActionPhraseArchive  = "archived"
+	ActionPhraseMarkRead = "marked as read"
+)
+
 // ModifyForPrompt returns the Gmail label changes to apply when prompt p matches an email,
 // whether the message should be trashed (kept separate from mod since trashing is a
 // distinct Gmail API call, not a label add/remove), and a human-readable description of
@@ -47,17 +56,17 @@ func ModifyForPrompt(p db.Prompt, labelID string) (mod gmailpkg.Modify, trash bo
 	case p.ActionSpam != 0:
 		mod.AddLabels = append(mod.AddLabels, gmailpkg.LabelSpam)
 		mod.RemoveLabels = append(mod.RemoveLabels, gmailpkg.LabelInbox)
-		actions = append(actions, "sent to spam")
+		actions = append(actions, ActionPhraseSpam)
 	case p.ActionTrash != 0:
 		trash = true
-		actions = append(actions, "trashed")
+		actions = append(actions, ActionPhraseTrash)
 	case p.ActionArchive != 0:
 		mod.RemoveLabels = append(mod.RemoveLabels, gmailpkg.LabelInbox)
-		actions = append(actions, "archived")
+		actions = append(actions, ActionPhraseArchive)
 	}
 	if p.ActionMarkRead != 0 {
 		mod.RemoveLabels = append(mod.RemoveLabels, gmailpkg.LabelUnread)
-		actions = append(actions, "marked as read")
+		actions = append(actions, ActionPhraseMarkRead)
 	}
 	return mod, trash, actions
 }
