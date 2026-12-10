@@ -216,7 +216,7 @@ func TestBuildReplayFeedbackTurn(t *testing.T) {
 		},
 	}
 
-	turn := buildReplayFeedbackTurn("a generic candidate rule", replay, examples, nil)
+	turn := buildReplayFeedbackTurn("", "a generic candidate rule", replay, examples, nil)
 
 	if !strings.Contains(turn, "3/5") {
 		t.Errorf("feedback turn missing the score: %s", turn)
@@ -234,7 +234,7 @@ func TestBuildReplayFeedbackTurn(t *testing.T) {
 
 func TestBuildReplayFeedbackTurn_HeldOutScoreShown(t *testing.T) {
 	replay := llm.ReplayResult{Total: 10, Passed: 8, HeldOutTotal: 4, HeldOutPassed: 2}
-	turn := buildReplayFeedbackTurn("a generic candidate rule", replay, nil, nil)
+	turn := buildReplayFeedbackTurn("", "a generic candidate rule", replay, nil, nil)
 	if !strings.Contains(turn, "2/4") {
 		t.Errorf("feedback turn missing the held-out score: %s", turn)
 	}
@@ -244,7 +244,7 @@ func TestBuildReplayFeedbackTurn_CitesExamplesNoted(t *testing.T) {
 	replayLLMExamples := []llm.ReplayExample{
 		{Sender: "notifications@github.com", Subject: "PR merged"},
 	}
-	turn := buildReplayFeedbackTurn("Email is from github and mentions a pull request", llm.ReplayResult{Total: 1, Passed: 0}, nil, replayLLMExamples)
+	turn := buildReplayFeedbackTurn("", "Email is from github and mentions a pull request", llm.ReplayResult{Total: 1, Passed: 0}, nil, replayLLMExamples)
 	if !strings.Contains(turn, "github") {
 		t.Errorf("expected the cited example domain to be called out: %s", turn)
 	}
@@ -254,7 +254,7 @@ func TestBuildReplayFeedbackTurn_NoFailuresOmitsBothGroups(t *testing.T) {
 	// Shouldn't normally be called with zero failures (the loop stops on a perfect score
 	// before ever building a feedback turn), but must degrade sanely rather than panic or
 	// print empty headers if it ever is.
-	turn := buildReplayFeedbackTurn("a rule", llm.ReplayResult{Total: 5, Passed: 5}, nil, nil)
+	turn := buildReplayFeedbackTurn("", "a rule", llm.ReplayResult{Total: 5, Passed: 5}, nil, nil)
 	if strings.Contains(turn, "WRONGLY CAUGHT") || strings.Contains(turn, "MISSED") {
 		t.Errorf("expected no failure group headers with zero failures: %s", turn)
 	}
@@ -269,7 +269,7 @@ func TestBuildReplayFeedbackTurn_OutOfRangeIndexSkippedNotPanicked(t *testing.T)
 		{Got: true, ExampleIndex: 5},
 		{Got: false, ExampleIndex: -1},
 	}}
-	turn := buildReplayFeedbackTurn("a rule", replay, examples, nil) // must not panic
+	turn := buildReplayFeedbackTurn("", "a rule", replay, examples, nil) // must not panic
 	if strings.Contains(turn, "a@example.com") {
 		t.Errorf("expected the out-of-range failures to be skipped, not mapped to an unrelated example: %s", turn)
 	}
@@ -298,7 +298,7 @@ func TestBuildReplayFeedbackTurn_HeldOutFailuresNeverShowContent(t *testing.T) {
 		},
 	}
 
-	turn := buildReplayFeedbackTurn("a generic candidate rule", replay, examples, replayLLMExamples)
+	turn := buildReplayFeedbackTurn("", "a generic candidate rule", replay, examples, replayLLMExamples)
 
 	if strings.Contains(turn, "secret@example.com") || strings.Contains(turn, "Held-out failure") || strings.Contains(turn, "held-out body") {
 		t.Errorf("held-out failure's content leaked into the feedback turn: %s", turn)

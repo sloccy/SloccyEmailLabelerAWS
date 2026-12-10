@@ -1919,3 +1919,17 @@ func TestClassifyPayload_KeepsZeroTemperature(t *testing.T) {
 		t.Errorf("classify Temperature = %v, want 0", inf.Temperature)
 	}
 }
+
+func TestStripDashes(t *testing.T) {
+	for in, want := range map[string]string{
+		"An update—shipped or delayed—on an order.": "An update, shipped or delayed, on an order.",
+		"Updates — including delays.":               "Updates, including delays.",
+		"Updates – not receipts.":                   "Updates, not receipts.",
+		"Hours 9–5, not-a-dash.":                    "Hours 9–5, not-a-dash.",
+		"Trailing —.":                               "Trailing.",
+	} {
+		if got := stripDashes(in); got != want {
+			t.Errorf("stripDashes(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -1178,6 +1178,21 @@ func sanitizeRuleText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// dashRe matches an em dash, or an en dash used as one (spaced). An unspaced en dash is a
+// range ("9–5") and is left alone.
+var dashRe = regexp.MustCompile(`\s*—\s*|\s+–\s+`)
+
+// stripDashes turns a rewritten rule's dashes into commas. The prompt asks for none, but
+// models vary in whether they listen. Applied before replay, so the stored rule is the one
+// that was scored.
+func stripDashes(s string) string {
+	s = dashRe.ReplaceAllString(s, ", ")
+	for _, p := range []string{".", ",", ";", ":"} {
+		s = strings.ReplaceAll(s, ", "+p, p)
+	}
+	return strings.Trim(s, ", ")
+}
+
 // improveSystemPrompt targets a small model with reasoning disabled (see reasoningOff,
 // applied below) applying the *output* of this call, one email at a time, with no
 // chain-of-thought budget of its own — so the rewritten rule has to be short and literal
@@ -1207,7 +1222,8 @@ const improveSystemPrompt = `You rewrite email-classification rules. Output only
 - Then, only if needed: what to exclude, phrased as "Do not match ...".
 - Keep the original scope. Never widen a narrow rule into a catch-all.
 - Never name a sender, domain, brand, subject line, or body phrase from the examples. If you can't state what the examples have in common without naming one of them, you haven't found the category yet — look again.
-- Plain declarative prose. No bullets, headings, markdown, quotes, or hedging.
+- Plain declarative prose. No bullets, headings, markdown, quotes, em dashes, or hedging.
+- Stay close to the original rule's length. Add words only for a case it gets wrong.
 - If PAST ATTEMPTS are shown, do not restate one of them. They already failed.
 
 A small model with no reasoning applies this rule to one email at a time, including emails
@@ -1512,7 +1528,7 @@ func (c *Client) ImprovePromptInstructions(ctx context.Context, req ImproveReque
 		// sanitizeRuleText can't distinguish it from a normal response.
 		slog.Warn("improve call hit max_tokens", "model", model, "effort", effort)
 	}
-	suggestion := sanitizeRuleText(answer)
+	suggestion := stripDashes(sanitizeRuleText(answer))
 
 	// Build updated conversation for storage
 	var conv []ChatMessage
@@ -1563,6 +1579,8 @@ type ReplayExample struct {
 	Want       bool
 	HeldOut    bool
 	WasCorrect bool
+	// Borrowed marks an example taken from another rule's reviews; see CitesExamples.
+	Borrowed bool
 }
 
 // ReplayFailure is one example the candidate rule scored incorrectly, for display next to
@@ -1851,6 +1869,11 @@ func senderDomainLabel(sender string) string {
 func CitesExamples(candidate string, examples []ReplayExample) []string {
 	tokens := make(map[string]bool)
 	for _, ex := range examples {
+		// A borrowed example was never shown to the improver, so it can't be cited, and
+		// matching its sender's domain label would only be coincidence.
+		if ex.Borrowed {
+			continue
+		}
 		if label := senderDomainLabel(ex.Sender); label != "" {
 			tokens[label] = true
 		}

@@ -6,11 +6,15 @@ import (
 	"html/template"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 //go:embed templates
 var templateFS embed.FS
+
+// wordCount is how long a rule reads, for comparing a rewrite with what it replaces.
+func wordCount(s string) int { return len(strings.Fields(s)) }
 
 // tmplFuncs returns the template FuncMap used by all templates.
 func tmplFuncs() template.FuncMap {
@@ -19,6 +23,7 @@ func tmplFuncs() template.FuncMap {
 		"fmtdateStacked": fmtdateStacked,
 		"fmtretention":   fmtretention,
 		"dict":           dict,
+		"wordcount":      wordCount,
 		"safeHTML":       safeHTML,
 		"asset":          assetURL,
 	}

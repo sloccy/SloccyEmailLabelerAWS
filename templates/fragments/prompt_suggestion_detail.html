@@ -116,6 +116,7 @@
       <div class="p-2 border border-danger rounded bg-body-secondary font-monospace small text-danger pre-wrap">{{.UserComment}}</div>
       {{else}}
       <pre class="p-2 border border-success rounded bg-body-secondary font-monospace small pre-wrap">{{.SuggestedInstructions}}</pre>
+      <div class="small text-muted">{{wordcount .SuggestedInstructions}} words (current {{wordcount .OriginalInstructions}})</div>
       {{end}}
     </div>
   </div>

@@ -235,6 +235,9 @@ type PromptExample struct {
 	// to have fixed exactly this and the rule regressed. This is the signal that lets the
 	// improver see "already tried and failed" instead of treating a recurrence as a
 	// brand-new problem (see gatherRawExamples' doc comment in improve.go).
+	// Borrowed marks a replay-only "should not match" example taken from another rule's
+	// reviews (see borrowNegatives, improve.go). Never persisted.
+	Borrowed            bool  `dynamodbav:"-"`
 	Recurred            bool  `dynamodbav:"-"`
 	RecurredFromVersion int64 `dynamodbav:"-"`
 }

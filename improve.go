@@ -267,6 +267,81 @@ func gatherRawExamples(ctx context.Context, store *db.Store, promptID int64) []d
 	return survivors
 }
 
+// borrowNegatives picks up to budget "should not match" examples for p out of the emails
+// reviews confirmed for other rules. A rule with no corrections of its own to that effect
+// is otherwise only ever tested on what it should match, so a rewrite matching everything
+// scores full marks. byRule holds one slice of confirmed_positive examples per other rule,
+// each newest-first; ownIDs are the messages p has any example for, which say nothing
+// about p not matching. Replay-only: the results are never stored or shown to the improver.
+func borrowNegatives(p db.Prompt, ownIDs map[string]bool, byRule [][]db.PromptExample, budget int) []db.PromptExample {
+	var pool []db.PromptExample
+	seen := make(map[string]bool)
+	// Interleave the rules so one busy rule doesn't supply every negative.
+	for i, more := 0, true; more; i++ {
+		more = false
+		for _, rows := range byRule {
+			if i >= len(rows) {
+				continue
+			}
+			more = true
+			ex := rows[i]
+			// An account-scoped rule never ran on another account's mail.
+			if ownIDs[ex.MessageID] || seen[ex.MessageID] || (p.AccountID != nil && ex.AccountID != *p.AccountID) {
+				continue
+			}
+			seen[ex.MessageID] = true
+			ex.PromptID, ex.Verdict, ex.Missed, ex.Borrowed = p.ID, db.VerdictConfirmedNegative, false, true
+			pool = append(pool, ex)
+		}
+	}
+	return roundRobinBySender(pool, max(budget, 0))
+}
+
+// gatherBorrowedNegatives reads the corpus borrowNegatives picks from, topping a rule's own
+// replay set up to replayCap negatives. Failed reads are logged and leave fewer examples.
+func gatherBorrowedNegatives(ctx context.Context, store *db.Store, p db.Prompt, replaySet []db.PromptExample, replayCap int) []db.PromptExample {
+	budget := replayCap
+	for _, ex := range replaySet {
+		if ex.Verdict == db.VerdictConfirmedNegative {
+			budget--
+		}
+	}
+	if budget <= 0 {
+		return nil
+	}
+	prompts, err := store.ListActivePrompts(ctx)
+	if err != nil {
+		slog.Error("borrow negatives: list prompts", "prompt_id", p.ID, "err", err)
+		return nil
+	}
+	// Read unfiltered: gatherRawExamples drops resolved rows, which still count here.
+	ownIDs := make(map[string]bool)
+	for _, v := range db.VerdictOrder {
+		own, err := store.ListExamplesByVerdict(ctx, p.ID, v, rawExampleLimit)
+		if err != nil {
+			slog.Error("borrow negatives: own examples", "prompt_id", p.ID, "err", err)
+			return nil
+		}
+		for _, ex := range own {
+			ownIDs[ex.MessageID] = true
+		}
+	}
+	var byRule [][]db.PromptExample
+	for _, other := range prompts {
+		// The same label means the same intent, e.g. another account's copy of this rule.
+		if other.ID == p.ID || other.LabelName == p.LabelName {
+			continue
+		}
+		rows, err := store.ListExamplesByVerdict(ctx, other.ID, db.VerdictConfirmedPositive, int32(min(budget, llm.ReplayExampleCapMax)))
+		if err != nil {
+			slog.Error("borrow negatives: other examples", "prompt_id", other.ID, "err", err)
+			continue
+		}
+		byRule = append(byRule, rows)
+	}
+	return borrowNegatives(p, ownIDs, byRule, budget)
+}
+
 // parseExampleCap is the pure parsing/clamping core shared by improveExampleCap and
 // replayExampleCap, mirroring parseImproveMaxRounds' shape: unset, unparsable, or
 // non-positive falls back to def; anything above maxCap clamps down to it.
@@ -667,12 +742,13 @@ func replayExamplesFor(examples []db.PromptExample, shown []db.PromptExample) []
 	out := make([]llm.ReplayExample, len(examples))
 	for i, ex := range examples {
 		out[i] = llm.ReplayExample{
-			Verdict: ex.Verdict,
-			Sender:  ex.Sender,
-			Subject: ex.Subject,
-			Excerpt: ex.BodyExcerpt,
-			Want:    ex.Verdict == db.VerdictConfirmedPositive,
-			HeldOut: !shownIDs[ex.MessageID],
+			Verdict:  ex.Verdict,
+			Sender:   ex.Sender,
+			Subject:  ex.Subject,
+			Excerpt:  ex.BodyExcerpt,
+			Want:     ex.Verdict == db.VerdictConfirmedPositive,
+			HeldOut:  !shownIDs[ex.MessageID],
+			Borrowed: ex.Borrowed,
 			// WasCorrect is the inverse of Missed, not of Verdict — see
 			// llm.ReplayExample.WasCorrect's doc comment. A confirmed_negative example the
 			// rule already correctly left unmatched is just as much "already correct" as a
@@ -961,11 +1037,15 @@ func hasTimeForAnotherRound(ctx context.Context, lastRound time.Duration) bool {
 // would actually be measuring examples the model had already seen. The count alone still
 // tells the model it's losing points outside the sample, which is the generalization
 // pressure this function exists to apply — it just can't be satisfied by memorizing lines.
-func buildReplayFeedbackTurn(candidate string, replay llm.ReplayResult, examples []db.PromptExample, replayLLMExamples []llm.ReplayExample) string {
+func buildReplayFeedbackTurn(original, candidate string, replay llm.ReplayResult, examples []db.PromptExample, replayLLMExamples []llm.ReplayExample) string {
 	var sb strings.Builder
 
 	if hits := llm.CitesExamples(candidate, replayLLMExamples); len(hits) > 0 {
 		fmt.Fprintf(&sb, "Your last rewrite named %s from the examples' senders. Replace it with the property those emails share, not the name itself.\n\n", strings.Join(hits, ", "))
+	}
+
+	if now, was := wordCount(candidate), wordCount(original); was > 0 && now*2 > was*3 {
+		fmt.Fprintf(&sb, "Your last rewrite is %d words against the original's %d. Cut it back to what the failures below need.\n\n", now, was)
 	}
 
 	fmt.Fprintf(&sb, "VALIDATION: your last rewrite scored %d/%d on the real classifier", replay.Passed, replay.Total)
@@ -1081,6 +1161,7 @@ func (r *improveRunner) improveAndFinalizeSuggestion(ctx context.Context, tw *tr
 	var concurrency int
 	if replayOn {
 		replayExamples = sampleExamples(raw, replayCap)
+		replayExamples = append(replayExamples, gatherBorrowedNegatives(ctx, r.store, p, replayExamples, replayCap)...)
 		replayLLMExamples = replayExamplesFor(replayExamples, examples)
 		for _, ex := range replayLLMExamples {
 			if ex.HeldOut {
@@ -1176,7 +1257,7 @@ func (r *improveRunner) improveAndFinalizeSuggestion(ctx context.Context, tw *tr
 		}
 
 		req.PriorConversation = conv
-		req.UserComment = buildReplayFeedbackTurn(suggested, replay, replayExamples, replayLLMExamples)
+		req.UserComment = buildReplayFeedbackTurn(originalInstructions, suggested, replay, replayExamples, replayLLMExamples)
 	}
 
 	bestIdx := selectBestRound(rounds, heldOutSubmitted)
