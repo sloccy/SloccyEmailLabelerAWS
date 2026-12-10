@@ -410,7 +410,7 @@ func TestPromptExamplesListTemplate_Renders(t *testing.T) {
 			view: promptExamplesView{ID: 1, Name: "News", Rows: []db.PromptExample{example}},
 			wantContains: []string{
 				"News", "Weekly digest", "a@example.com", "not a newsletter", `data-missed="true"`,
-				`data-verdict="nomatch"`, "/fragments/prompts/0/examples/delete", "Clear all",
+				`data-verdict="nomatch"`, "Rule matched it", "rule got this wrong", "/fragments/prompts/0/examples/delete", "Clear all",
 			},
 			wantAbsent: []string{"Only the newest"},
 		},

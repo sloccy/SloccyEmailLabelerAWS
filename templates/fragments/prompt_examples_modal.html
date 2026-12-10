@@ -34,6 +34,8 @@
 
 {{define "example_row"}}
 {{$match := eq .Verdict "confirmed_positive"}}
+{{/* What the rule itself said: it differs from the verdict exactly when it got it wrong. */}}
+{{$ruleMatched := ne $match .Missed}}
 <li class="example-row border-top py-2" data-verdict="{{if $match}}match{{else}}nomatch{{end}}" data-missed="{{.Missed}}">
   <input type="hidden" name="verdict" value="{{.Verdict}}">
   <input type="hidden" name="createdAt" value="{{.CreatedAt}}">
@@ -42,6 +44,8 @@
     <div class="small flex-grow-1" style="min-width:0;flex-basis:18rem">
       <div>
         <span class="font-monospace text-muted">{{fmtdate .CreatedAt}}</span>
+        <span class="text-muted ms-1">{{if $ruleMatched}}Rule matched it{{else}}Rule didn't match it{{end}}</span>
+        {{if .Missed}}<span class="badge border border-warning text-warning ms-1">rule got this wrong</span>{{end}}
         {{if .ResolvedBySuggestionID}}<span class="badge border text-secondary ms-1" title="Already built into the rule by an applied suggestion">resolved</span>{{end}}
       </div>
       <div class="text-break">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</div>
@@ -57,19 +61,11 @@
     <div class="d-flex flex-wrap gap-2 align-items-start">
       <div class="btn-group btn-group-sm" role="group" aria-label="Should this rule match">
         <button type="button" class="btn btn-outline-secondary{{if $match}} active{{end}}"
-          {{if not $match}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit" hx-vals='{"field":"verdict"}'{{end}}
+          {{if not $match}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit"{{end}}
           hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML">Should match</button>
         <button type="button" class="btn btn-outline-secondary{{if not $match}} active{{end}}"
-          {{if $match}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit" hx-vals='{"field":"verdict"}'{{end}}
+          {{if $match}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit"{{end}}
           hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML">Should not</button>
-      </div>
-      <div class="btn-group btn-group-sm" role="group" aria-label="Did the rule get it right">
-        <button type="button" class="btn btn-outline-secondary{{if not .Missed}} active{{end}}"
-          {{if .Missed}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit" hx-vals='{"field":"missed"}'{{end}}
-          hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML">Rule right</button>
-        <button type="button" class="btn btn-outline-warning{{if .Missed}} active{{end}}"
-          {{if not .Missed}}hx-post="/fragments/prompts/{{.PromptID}}/examples/edit" hx-vals='{"field":"missed"}'{{end}}
-          hx-include="closest .example-row" hx-target="closest .example-row" hx-swap="outerHTML">Rule wrong</button>
       </div>
       <button type="button" class="btn btn-outline-danger btn-sm"
         hx-post="/fragments/prompts/{{.PromptID}}/examples/delete"

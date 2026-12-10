@@ -358,26 +358,18 @@ func otherRows(replaced, rewritten []db.PromptExample) []db.PromptExample {
 	return slices.DeleteFunc(slices.Clone(replaced), func(ex db.PromptExample) bool { return over[ex.ID] })
 }
 
-// editExample returns ex with one of its two facts flipped, for the examples pop-up.
-// "verdict" changes whether the rule should match: what the model originally said stays, so
-// whether it was wrong flips too. "missed" corrects the record of what the model said.
-func editExample(ex db.PromptExample, field string) (db.PromptExample, bool) {
-	switch field {
-	case "verdict":
-		if ex.Verdict == db.VerdictConfirmedPositive {
-			ex.Verdict = db.VerdictConfirmedNegative
-		} else {
-			ex.Verdict = db.VerdictConfirmedPositive
-		}
-		ex.Missed = !ex.Missed
-	case "missed":
-		ex.Missed = !ex.Missed
-	default:
-		return ex, false
+// flipExample returns ex with the user's call reversed on whether the rule should match.
+// What the rule actually did is history and stays put, so whether it was wrong flips too.
+func flipExample(ex db.PromptExample) db.PromptExample {
+	if ex.Verdict == db.VerdictConfirmedPositive {
+		ex.Verdict = db.VerdictConfirmedNegative
+	} else {
+		ex.Verdict = db.VerdictConfirmedPositive
 	}
+	ex.Missed = !ex.Missed
 	// Whatever a suggestion fixed no longer describes this row.
 	ex.ResolvedBySuggestionID = nil
-	return ex, true
+	return ex
 }
 
 func (s *server) handleRecategorizeForm(w http.ResponseWriter, r *http.Request) {

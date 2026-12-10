@@ -77,19 +77,16 @@ func TestSupersede(t *testing.T) {
 	}
 }
 
-func TestEditExample(t *testing.T) {
+func TestFlipExample(t *testing.T) {
 	const pos, neg = db.VerdictConfirmedPositive, db.VerdictConfirmedNegative
 	start := db.PromptExample{ID: 4, CreatedAt: "t", Verdict: neg, Missed: true, ResolvedBySuggestionID: new(int64(2))}
 
-	got, ok := editExample(start, "verdict")
-	if !ok || got.Verdict != pos || got.Missed || got.ResolvedBySuggestionID != nil || got.ID != 4 || got.CreatedAt != "t" {
-		t.Errorf("verdict: ok=%v %+v", ok, got)
+	got := flipExample(start)
+	if got.Verdict != pos || got.Missed || got.ResolvedBySuggestionID != nil || got.ID != 4 || got.CreatedAt != "t" {
+		t.Errorf("flipped: %+v", got)
 	}
-	if got, ok = editExample(start, "missed"); !ok || got.Verdict != neg || got.Missed {
-		t.Errorf("missed: ok=%v %+v", ok, got)
-	}
-	if _, ok := editExample(start, "other"); ok {
-		t.Error("an unknown field should be rejected")
+	if back := flipExample(got); back.Verdict != neg || !back.Missed {
+		t.Errorf("flipped back: %+v", back)
 	}
 }
 

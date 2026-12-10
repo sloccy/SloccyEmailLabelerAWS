@@ -784,11 +784,7 @@ func (s *server) handleEditPromptExample(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	edited, ok := editExample(old, r.FormValue("field"))
-	if !ok {
-		http.Error(w, "unknown field", http.StatusBadRequest)
-		return
-	}
+	edited := flipExample(old)
 	copies := s.otherCopies(ctx, old)
 	// Write before deleting, so a failure can't lose the example.
 	if err := s.store.PutPromptExample(ctx, edited); err != nil {
@@ -796,10 +792,7 @@ func (s *server) handleEditPromptExample(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "save failed", http.StatusInternalServerError)
 		return
 	}
-	gone := copies
-	if edited.Verdict != old.Verdict {
-		gone = append(slices.Clone(copies), old)
-	}
+	gone := append(slices.Clone(copies), old)
 	if err := s.store.DeletePromptExamples(ctx, gone); err != nil {
 		slog.Error("edit prompt example: delete old rows", "prompt_id", old.PromptID, "err", err)
 	}
