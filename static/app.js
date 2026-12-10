@@ -97,94 +97,94 @@ function downloadLogs() {
   window.location.href = `/api/logs/download?start=${encodeURIComponent(toUTC(start))}&end=${encodeURIComponent(toUTC(end))}`;
 }
 
-// ---- Drag to reorder (native HTML drag-and-drop) ----
-let _dragEl = null;
-let _dragPlaceholder = null;
-
-function _initDragReorder() {
+// ---- Reorder rules (drag the handle, or the up/down buttons) ----
+// Pointer events rather than native HTML drag-and-drop, so touch works. Everything is
+// delegated from #prompts-list and bound once: htmx swaps inside it need no re-binding.
+function _initReorder() {
   const list = document.getElementById('prompts-list');
   if (!list) return;
+  const scroller = list.closest('.main');
+  const order = () => [...list.querySelectorAll(':scope > .card[data-id]')].map(c => parseInt(c.dataset.id, 10));
+  const isCard = el => el && el.matches('.card[data-id]');
+  const middle = el => { const r = el.getBoundingClientRect(); return r.top + r.height / 2; };
+  let saving = Promise.resolve();
 
-  list.querySelectorAll('.drag-handle').forEach(handle => {
-    const card = handle.closest('.card[data-id]');
-    if (!card) return;
-    // Only the handle grabs the card into drag mode - if the whole card were
-    // draggable, click-drag inside its inputs/textareas would be hijacked as a
-    // drag gesture instead of text selection.
-    card.draggable = false;
+  function reload() {
+    const accountId = document.getElementById('prompt-filter-account')?.value || '';
+    htmx.ajax('GET', accountId ? `/fragments/prompts?account_id=${accountId}` : '/fragments/prompts', { target: '#prompts-list', swap: 'innerHTML' });
+  }
 
-    if (!handle.dataset.dragBound) {
-      handle.dataset.dragBound = '1';
-      const arm = () => { card.draggable = true; };
-      const disarm = () => { card.draggable = false; };
-      handle.addEventListener('mousedown', arm);
-      handle.addEventListener('touchstart', arm);
-      handle.addEventListener('mouseup', disarm);
-      handle.addEventListener('touchend', disarm);
-    }
-
-    card.addEventListener('dragstart', e => {
-      _dragEl = card;
-      card.classList.add('drag-ghost');
-      e.dataTransfer.effectAllowed = 'move';
-      // Needed for Firefox
-      e.dataTransfer.setData('text/plain', '');
-    });
-
-    card.addEventListener('dragend', async () => {
-      card.classList.remove('drag-ghost');
-      card.draggable = false;
-      if (_dragPlaceholder && _dragPlaceholder.parentNode) {
-        _dragPlaceholder.parentNode.removeChild(_dragPlaceholder);
-      }
-      _dragPlaceholder = null;
-      const dropped = _dragEl;
-      _dragEl = null;
-      if (!dropped) return;
-
-      const orderedIds = [...list.querySelectorAll('.card[data-id]')].map(c => parseInt(c.dataset.id));
+  // Saves are chained so that a quick second move can't overtake the first.
+  function save(ids) {
+    saving = saving.then(async () => {
       const resp = await fetch('/api/prompts/reorder', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ordered_ids: orderedIds }),
+        body: JSON.stringify({ ordered_ids: ids }),
       });
-      if (!resp.ok) {
-        toast('Failed to save order.', 'error');
-        const accountId = document.getElementById('prompt-filter-account')?.value || '';
-        htmx.ajax('GET', accountId ? `/fragments/prompts?account_id=${accountId}` : '/fragments/prompts', { target: '#prompts-list', swap: 'innerHTML' });
-      }
-    });
-  });
-
-  list.addEventListener('dragover', e => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    if (!_dragEl) return;
-    const target = _getDropTarget(e.clientY, list);
-    if (target && target !== _dragEl) {
-      const rect = target.getBoundingClientRect();
-      if (e.clientY < rect.top + rect.height / 2) {
-        list.insertBefore(_dragEl, target);
-      } else {
-        list.insertBefore(_dragEl, target.nextSibling);
-      }
-    }
-  });
-}
-
-function _getDropTarget(y, list) {
-  const cards = [...list.querySelectorAll('.card[data-id]')].filter(c => c !== _dragEl);
-  let closest = null;
-  let closestDist = Infinity;
-  for (const card of cards) {
-    const rect = card.getBoundingClientRect();
-    const mid = rect.top + rect.height / 2;
-    const dist = Math.abs(y - mid);
-    if (dist < closestDist) { closestDist = dist; closest = card; }
+      if (!resp.ok) throw new Error(resp.status);
+    }).catch(() => { toast('Failed to save order.', 'error'); reload(); });
   }
-  return closest;
-}
 
-document.getElementById('prompts-list').addEventListener('htmx:afterSwap', _initDragReorder);
+  list.addEventListener('click', e => {
+    const btn = e.target.closest('[data-move]');
+    if (!btn) return;
+    const card = btn.closest('.card[data-id]');
+    const up = btn.dataset.move === 'up';
+    const other = up ? card.previousElementSibling : card.nextElementSibling;
+    if (!isCard(other)) return;
+    if (up) other.before(card); else other.after(card);
+    btn.focus();
+    save(order());
+  });
+
+  list.addEventListener('pointerdown', e => {
+    const handle = e.target.closest('.drag-handle');
+    if (!handle || e.button !== 0) return;
+    e.preventDefault();
+    const card = handle.closest('.card[data-id]');
+    const before = order();
+    let y = e.clientY;
+    let frame = 0;
+    card.classList.add('drag-ghost');
+
+    // The neighbours move around the dragged card, which itself stays in place in the DOM.
+    // A neighbour is passed only once the pointer crosses its middle, so cards of very
+    // different heights don't flicker back and forth.
+    function reorder() {
+      let el;
+      while (isCard(el = card.previousElementSibling) && y < middle(el)) card.after(el);
+      while (isCard(el = card.nextElementSibling) && y > middle(el)) card.before(el);
+    }
+    // Scroll while the pointer is held near the top or bottom edge.
+    function autoScroll() {
+      const edge = 70;
+      const r = scroller.getBoundingClientRect();
+      const step = y < r.top + edge ? -12 : y > r.bottom - edge ? 12 : 0;
+      if (step) { scroller.scrollBy(0, step); reorder(); }
+      frame = requestAnimationFrame(autoScroll);
+    }
+    function move(ev) {
+      if (ev.pointerId !== e.pointerId) return;
+      y = ev.clientY;
+      reorder();
+    }
+    function end(ev) {
+      if (ev.pointerId !== e.pointerId) return;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
+      cancelAnimationFrame(frame);
+      card.classList.remove('drag-ghost');
+      const after = order();
+      if (after.join() !== before.join()) save(after);
+    }
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+    if (scroller) frame = requestAnimationFrame(autoScroll);
+  });
+}
+_initReorder();
 
 // ---- Builder SSE ----
 let _builderEs = null;

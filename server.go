@@ -26,8 +26,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/sloccy/ollamail-aws/db"
 	"github.com/sloccy/ollamail-aws/gmail"
 	"github.com/sloccy/ollamail-aws/llm"
@@ -85,6 +87,9 @@ type server struct {
 	// nil when cfg.ImproveFunctionName is unset (local dev, tests) or the AWS config
 	// couldn't be loaded — either way, dispatchImprove falls back to improver directly.
 	improveLambda *lambda.Client
+	// scanLambda starts the MODE=scan function for "Scan Now"; nil when
+	// cfg.ScanFunctionName is unset, which runs the scan inside the request instead.
+	scanLambda *lambda.Client
 
 	// OAuth state: short-lived in-memory map (single instance, no need for persistent
 	// storage), keyed by the CSRF state token; carries the PKCE verifier for the exchange.
@@ -116,6 +121,14 @@ func newServer(ctx context.Context, store *db.Store, llmClient *llm.Client, auth
 			slog.Error("load aws config for improve dispatch, falling back to in-process", "err", err)
 		} else {
 			s.improveLambda = lambda.NewFromConfig(awsCfg)
+		}
+	}
+
+	if cfg.ScanFunctionName != "" {
+		if awsCfg, err := awsconfig.LoadDefaultConfig(ctx); err != nil {
+			slog.Error("load aws config for scan dispatch, scans will run in-request", "err", err)
+		} else {
+			s.scanLambda = lambda.NewFromConfig(awsCfg)
 		}
 	}
 
@@ -1566,9 +1579,23 @@ func (s *server) startWatch(ctx context.Context, accountID int64, credJSON strin
 
 func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
 	s.store.Log("INFO", "Manual scan triggered")
-	scanOnce(r.Context(), s.store, s.llm, s.auth, s.cfg)
+	msg, kind := "Scan complete", toastTypeSuccess
+	if s.scanLambda == nil {
+		scanOnce(r.Context(), s.store, s.llm, s.auth, s.cfg)
+	} else {
+		// A scan can easily outlast this function's 30s timeout, so hand it to the scan
+		// function. Its handler ignores the payload.
+		msg = "Scan started \u2014 progress shows in the logs"
+		if _, err := s.scanLambda.Invoke(r.Context(), &lambda.InvokeInput{
+			FunctionName:   aws.String(s.cfg.ScanFunctionName),
+			InvocationType: lambdatypes.InvocationTypeEvent,
+		}); err != nil {
+			slog.Error("start scan: invoke failed", "function", s.cfg.ScanFunctionName, "err", err)
+			msg, kind = "Couldn't start the scan", "error"
+		}
+	}
 	setHxTrigger(w, map[string]any{
-		triggerShowToast:   map[string]any{toastKeyMessage: "Scan complete", jsonKeyType: toastTypeSuccess},
+		triggerShowToast:   map[string]any{toastKeyMessage: msg, jsonKeyType: kind},
 		"refreshDashboard": "",
 	})
 	w.WriteHeader(http.StatusOK)
@@ -1603,6 +1630,31 @@ func (s *server) handleAccountOptions(w http.ResponseWriter, r *http.Request) {
 // JSON APIs
 // ============================================================
 
+// mergeOrder returns all with the IDs listed in moved rearranged into moved's order. They
+// fill the positions those IDs already hold; every other ID stays where it is. IDs in moved
+// that aren't in all, and repeats, are ignored.
+func mergeOrder(all, moved []int64) []int64 {
+	pending := make(map[int64]bool, len(all))
+	for _, id := range all {
+		pending[id] = true
+	}
+	var queue []int64
+	listed := make(map[int64]bool, len(moved))
+	for _, id := range moved {
+		if pending[id] && !listed[id] {
+			listed[id] = true
+			queue = append(queue, id)
+		}
+	}
+	out := slices.Clone(all)
+	for i, id := range out {
+		if listed[id] {
+			out[i], queue = queue[0], queue[1:]
+		}
+	}
+	return out
+}
+
 func (s *server) handleReorderPrompts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var body struct {
@@ -1612,7 +1664,18 @@ func (s *server) handleReorderPrompts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad body", http.StatusBadRequest)
 		return
 	}
-	if err := s.store.ReorderPrompts(ctx, body.OrderedIDs); err != nil {
+	// The page may be filtered to one account and so list only some of the rules: reorder
+	// those among the positions they hold, then renumber every rule.
+	prompts, err := s.store.ListPrompts(ctx)
+	if err != nil {
+		http.Error(w, "reorder failed", http.StatusInternalServerError)
+		return
+	}
+	all := make([]int64, len(prompts))
+	for i, p := range prompts {
+		all[i] = p.ID
+	}
+	if err := s.store.ReorderPrompts(ctx, mergeOrder(all, body.OrderedIDs)); err != nil {
 		http.Error(w, "reorder failed", http.StatusInternalServerError)
 		return
 	}

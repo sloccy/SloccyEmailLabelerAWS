@@ -24,6 +24,10 @@ type Config struct {
 	// round in-process via a goroutine, same as before this was split into its own Lambda.
 	ImproveFunctionName string
 
+	// ScanFunctionName is the scan function the web UI's "Scan Now" invokes. Empty (local
+	// dev, tests) runs the scan inside the web request.
+	ScanFunctionName string
+
 	// Gmail push (users.watch → Pub/Sub → PushFunction webhook).
 	PubSubTopic        string // projects/<proj>/topics/<name>; empty disables watch registration
 	PushAudience       string // expected OIDC audience on the Pub/Sub push JWT
@@ -57,6 +61,7 @@ func loadConfig() Config {
 		Mode:               getEnv("MODE", "web"),
 
 		ImproveFunctionName: getEnv("IMPROVE_FUNCTION_NAME", ""),
+		ScanFunctionName:    getEnv("SCAN_FUNCTION_NAME", ""),
 
 		PubSubTopic:        getEnv("PUBSUB_TOPIC", ""),
 		PushAudience:       getEnv("PUSH_OIDC_AUDIENCE", ""),

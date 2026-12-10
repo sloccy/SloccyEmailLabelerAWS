@@ -235,7 +235,10 @@ Resources:
               - Effect: Allow
                 Action:
                   - lambda:InvokeFunction
-                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-improve
+                Resource:
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-improve
+                  # WebFunction's "Scan Now" starts ScanFunction the same way.
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ollamail-scan-fn-arm
 
   # ----------------------------------------------------------------
   # Web function — serves the management UI via Function URL
@@ -287,6 +290,8 @@ Resources:
           # Resource ARN above — !Ref ImproveFunction would work too, but the fixed string
           # keeps this in the same "no !GetAtt back into LambdaRole" family as the IAM entry.
           IMPROVE_FUNCTION_NAME: !Sub ${AWS::StackName}-improve
+          # "Scan Now" hands the scan to ScanFunction (its fixed name, see there).
+          SCAN_FUNCTION_NAME: ollamail-scan-fn-arm
 
   # SAM auto-generates these two public-invoke permissions only when
   # FunctionUrlConfig.AuthType is the literal string "NONE". WebFunction's AuthType

@@ -2,7 +2,11 @@
 <div class="card mb-3" id="prompt-card-{{.ID}}" data-id="{{.ID}}">
   <div class="card-body">
     <div class="d-flex align-items-start justify-content-between gap-3">
-      <div class="drag-handle" title="Drag to reorder">&#9776;</div>
+      <div class="d-flex flex-column align-items-center flex-shrink-0">
+        <button type="button" class="move-btn" data-move="up" title="Move up" aria-label="Move up">&#9650;</button>
+        <div class="drag-handle px-1" title="Drag to reorder">&#9776;</div>
+        <button type="button" class="move-btn" data-move="down" title="Move down" aria-label="Move down">&#9660;</button>
+      </div>
       <div class="flex-grow-1">
         <div class="fw-semibold mb-1">{{.Name}}</div>
         <div class="font-monospace small text-muted mb-2">Created {{fmtdate .CreatedAt}}</div>

@@ -134,7 +134,9 @@ h1,h2,h3,h4,h5,h6 { letter-spacing: -0.025em; }
 }
 
 /* Drag */
-.drag-handle { cursor: grab; color: var(--om-text-60); font-size: 16px; padding: 0 8px 0 0; flex-shrink: 0; user-select: none; margin-top: 2px; }
+.drag-handle { cursor: grab; color: var(--om-text-60); font-size: 16px; padding: 0 8px 0 0; flex-shrink: 0; user-select: none; margin-top: 2px; touch-action: none; }
+.move-btn { background: none; border: 0; padding: 2px 4px; line-height: 1; font-size: 11px; color: var(--om-text-60); }
+.move-btn:hover, .move-btn:focus-visible { color: var(--om-primary); }
 .drag-handle:active { cursor: grabbing; }
 .drag-ghost { opacity: 0.4; border-color: var(--om-primary) !important; border-style: dashed !important; }
 

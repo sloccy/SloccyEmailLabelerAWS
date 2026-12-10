@@ -2,7 +2,6 @@
 <div class="card mb-3" id="prompt-card-{{.Prompt.ID}}" data-id="{{.Prompt.ID}}">
   <div class="card-body">
     <div class="d-flex align-items-start gap-3">
-      <div class="drag-handle text-muted">&#9776;</div>
       <div class="flex-grow-1">
         <form hx-put="/fragments/prompts/{{.Prompt.ID}}"
               hx-target="#prompts-list"
