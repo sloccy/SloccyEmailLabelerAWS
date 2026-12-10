@@ -376,7 +376,7 @@ func (s *server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	var wg sync.WaitGroup
 	wg.Go(func() { accounts, _ = s.store.ListAccountsSafe(ctx) })
 	wg.Go(func() { prompts, _ = s.store.ListActivePrompts(ctx) })
-	wg.Go(func() { logs, _ = s.store.GetLogs(ctx, 100) })
+	wg.Go(func() { logs, _ = s.store.GetLogs(ctx, 15) })
 	wg.Go(func() { history, _ = s.store.GetHistoryStats(ctx, since30d) })
 	wg.Go(func() { timeoutCount, _ = s.store.CountLogsByLevel(ctx, llm.LogLevelTimeout, since30d) })
 	wg.Wait()
