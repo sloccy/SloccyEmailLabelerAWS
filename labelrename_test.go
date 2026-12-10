@@ -37,12 +37,23 @@ func TestPlanLabelRename(t *testing.T) {
 
 	for name, p := range map[string]labelRenamePlan{
 		"shared with a global rule": planLabelRename("Receipts", "Bills", 3, two, prompts, labels),
-		"target exists":             planLabelRename("Receipts", "other", 1, nil, prompts, labels),
-		"inside itself":             planLabelRename("Receipts", "Receipts/Old", 1, nil, prompts, labels),
+		"target used by a rule": planLabelRename("Receipts", "other", 1, nil,
+			append([]db.Prompt{{ID: 5, LabelName: "Other"}}, prompts...), labels),
+		"inside itself": planLabelRename("Receipts", "Receipts/Old", 1, nil, prompts, labels),
 	} {
 		if p.Refusal == "" || len(p.Labels) != 0 || len(p.Rules) != 0 {
 			t.Errorf("%s should refuse: %+v", name, p)
 		}
+	}
+	// An unused label with the new name is cleared out of the way, not a reason to refuse.
+	plan = planLabelRename("Receipts", "other", 1, nil, prompts, labels)
+	if plan.Refusal != "" || len(plan.InTheWay[1]) != 1 || plan.InTheWay[1][0].ID != "o" {
+		t.Errorf("in the way: %+v", plan)
+	}
+	// An account that no longer has the old label has nothing in the way.
+	renamed := map[int64][]gmail.Label{1: {{ID: "o", Name: "Other"}}}
+	if p := planLabelRename("Receipts", "Other", 1, nil, prompts[:1], renamed); p.Refusal != "" || len(p.InTheWay) != 0 {
+		t.Errorf("already renamed: %+v", p)
 	}
 	if p := planLabelRename("Receipts", "receipts", 1, nil, prompts, labels); p.Refusal != "" {
 		t.Errorf("a change of case is a rename: %s", p.Refusal)
@@ -74,5 +85,15 @@ func TestPlanRetentionRename(t *testing.T) {
 	}
 	if len(remove.Rules) != 1 || remove.Rules[0].ID != 3 || len(remove.Exemptions) != 0 {
 		t.Errorf("remove = %+v", remove)
+	}
+}
+
+func TestPlanRetentionRenameKeepsExisting(t *testing.T) {
+	stored := map[int64]retentionSet{db.AllAccountsID: {Rules: []db.LabelRetention{
+		{ID: 1, LabelName: "A", Days: 30}, {ID: 2, LabelName: "B", Days: 14},
+	}}}
+	add, remove := planRetentionRename("A", "B", nil, stored)
+	if len(add.Rules) != 0 || len(remove.Rules) != 1 || remove.Rules[0].ID != 1 {
+		t.Errorf("add %+v remove %+v", add.Rules, remove.Rules)
 	}
 }

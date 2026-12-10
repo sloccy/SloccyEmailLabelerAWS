@@ -31,7 +31,9 @@ function toast(msg, type = 'success') {
   const body = document.getElementById('toast-body');
   el.className = 'toast align-items-center border-0 text-bg-' + (type === 'error' ? 'danger' : type === 'warning' ? 'warning' : type === 'info' ? 'info' : 'success');
   body.textContent = msg;
-  bootstrap.Toast.getOrCreateInstance(el, { delay: 3500 }).show();
+  // A failure explains itself in a sentence or two, which takes longer to read.
+  bootstrap.Toast.getOrCreateInstance(el).dispose();
+  new bootstrap.Toast(el, { delay: type === 'error' ? 12000 : 3500 }).show();
 }
 
 // ---- Navigation ----

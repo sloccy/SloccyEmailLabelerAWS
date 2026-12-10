@@ -266,17 +266,23 @@ func (c *Client) post(ctx context.Context, path string, in any, out any) error {
 	return c.send(ctx, http.MethodPost, path, in, out)
 }
 
-// send issues a request with a JSON body, decoding the reply into out unless it's nil.
+// send issues a request, with in as a JSON body unless it's nil, decoding the reply into out unless it's nil.
 func (c *Client) send(ctx context.Context, method, path string, in any, out any) error {
-	body, err := json.Marshal(in)
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, gmailBase+path, body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, gmailBase+path, bytes.NewReader(body))
-	if err != nil {
-		return err
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -403,6 +409,20 @@ func EnsureLabel(ctx context.Context, svc *Client, name string) error {
 // RenameLabel renames a label in place; its emails keep it.
 func RenameLabel(ctx context.Context, svc *Client, id, name string) error {
 	return svc.send(ctx, http.MethodPatch, "/labels/"+url.PathEscape(id), map[string]string{"name": name}, nil)
+}
+
+// LabelMessageCount returns how many emails carry the label.
+func LabelMessageCount(ctx context.Context, svc *Client, id string) (int64, error) {
+	var res struct {
+		MessagesTotal int64 `json:"messagesTotal"`
+	}
+	err := svc.get(ctx, "/labels/"+url.PathEscape(id), nil, &res)
+	return res.MessagesTotal, err
+}
+
+// DeleteLabel removes a label. Emails that carried it lose it but are otherwise untouched.
+func DeleteLabel(ctx context.Context, svc *Client, id string) error {
+	return svc.send(ctx, http.MethodDelete, "/labels/"+url.PathEscape(id), nil, nil)
 }
 
 // ErrHistoryTooOld is returned by ListHistoryAddedMessageIDs when the supplied

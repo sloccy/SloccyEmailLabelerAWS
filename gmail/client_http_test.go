@@ -487,3 +487,24 @@ func TestRenameLabel(t *testing.T) {
 		t.Errorf("request = %q", got)
 	}
 }
+
+func TestLabelMessageCountAndDelete(t *testing.T) {
+	var deleted string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted = r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(w, map[string]any{"messagesTotal": 3})
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestClient(t, srv)
+
+	if n, err := LabelMessageCount(t.Context(), c, "Label_7"); err != nil || n != 3 {
+		t.Errorf("count = %d, %v", n, err)
+	}
+	if err := DeleteLabel(t.Context(), c, "Label_7"); err != nil || !strings.HasSuffix(deleted, "/labels/Label_7") {
+		t.Errorf("delete: %q, %v", deleted, err)
+	}
+}

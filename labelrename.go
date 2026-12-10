@@ -38,7 +38,15 @@ type labelRenamePlan struct {
 	Labels map[int64][]gmail.Label
 	// Rules are the other rules that follow, carrying their new label names.
 	Rules []db.Prompt
+	// InTheWay holds, per account, the labels already using a name being renamed to. They
+	// have to be removed first, which is only safe when no email carries them.
+	InTheWay map[int64][]gmail.Label
 }
+
+// renameRefusedError says why a label was left alone; the rule should keep its old one.
+type renameRefusedError string
+
+func (r renameRefusedError) Error() string { return string(r) }
 
 // planLabelRename decides what a label rename touches, for the rule ruleID that applies
 // to the account scope (nil for all accounts). labels holds the current Gmail labels of the
@@ -49,7 +57,7 @@ func planLabelRename(from, to string, ruleID int64, scope *int64, prompts []db.P
 		return refuse("a label can't be moved inside itself")
 	}
 
-	plan := labelRenamePlan{Labels: make(map[int64][]gmail.Label)}
+	plan := labelRenamePlan{Labels: make(map[int64][]gmail.Label), InTheWay: make(map[int64][]gmail.Label)}
 	for _, p := range prompts {
 		name, moves := renamedLabel(p.LabelName, from, to)
 		if p.ID == ruleID || !moves {
@@ -68,36 +76,37 @@ func planLabelRename(from, to string, ruleID int64, scope *int64, prompts []db.P
 	}
 
 	for accountID, existing := range labels {
-		// Names that stay put, which a renamed label mustn't collide with. Gmail compares
-		// them without regard to case.
-		taken := make(map[string]bool)
+		// Labels that stay put, keyed by lower case: Gmail compares names without regard
+		// to it.
+		staying := make(map[string]gmail.Label)
 		var moving []gmail.Label
 		for _, l := range existing {
 			if name, moves := renamedLabel(l.Name, from, to); moves {
 				moving = append(moving, gmail.Label{ID: l.ID, Name: name})
 			} else {
-				taken[strings.ToLower(l.Name)] = true
-			}
-		}
-		for _, name := range append([]string{to}, labelNames(moving)...) {
-			if taken[strings.ToLower(name)] {
-				return refuse(fmt.Sprintf("a label named %q already exists", name))
+				staying[strings.ToLower(l.Name)] = l
 			}
 		}
 		slices.SortFunc(moving, func(a, b gmail.Label) int { return cmp.Compare(a.Name, b.Name) })
+		for _, l := range moving {
+			other, ok := staying[strings.ToLower(l.Name)]
+			if !ok {
+				continue
+			}
+			for _, p := range prompts {
+				_, moves := renamedLabel(p.LabelName, from, to)
+				covers := p.AccountID == nil || *p.AccountID == accountID
+				if p.ID != ruleID && !moves && covers && strings.EqualFold(p.LabelName, other.Name) {
+					return refuse(fmt.Sprintf("the rule %q already uses %q", p.Name, other.Name))
+				}
+			}
+			plan.InTheWay[accountID] = append(plan.InTheWay[accountID], other)
+		}
 		if len(moving) > 0 {
 			plan.Labels[accountID] = moving
 		}
 	}
 	return plan
-}
-
-func labelNames(labels []gmail.Label) []string {
-	names := make([]string, len(labels))
-	for i, l := range labels {
-		names[i] = l.Name
-	}
-	return names
 }
 
 type retentionSet struct {
@@ -107,7 +116,8 @@ type retentionSet struct {
 
 // planRetentionRename works out which retention entries to add and which old ones they
 // replace. stored holds the entries under the all-accounts ID and each account in scope.
-// A rule for one account leaves all-accounts entries alone, since other accounts still use
+// An entry already under the new name wins over the one moving there. A rule for one
+// account leaves all-accounts entries alone, since other accounts still use
 // them, and gives its own account a copy under the new name.
 func planRetentionRename(from, to string, scope *int64, stored map[int64]retentionSet) (add, remove retentionSet) {
 	own := map[string]bool{}
@@ -131,7 +141,9 @@ func planRetentionRename(from, to string, scope *int64, stored map[int64]retenti
 			if !moves || (copyOnly && own[r.LabelName]) {
 				continue
 			}
-			add.Rules = append(add.Rules, db.LabelRetention{AccountID: target, LabelName: name, Days: r.Days})
+			if !slices.ContainsFunc(stored[target].Rules, func(have db.LabelRetention) bool { return have.LabelName == name }) {
+				add.Rules = append(add.Rules, db.LabelRetention{AccountID: target, LabelName: name, Days: r.Days})
+			}
 			if !copyOnly {
 				remove.Rules = append(remove.Rules, r)
 			}
@@ -151,7 +163,8 @@ func planRetentionRename(from, to string, scope *int64, stored map[int64]retenti
 }
 
 // renameLabel carries a rule's label rename through to Gmail, other rules and retention.
-// note says what happened, for the user; err reports anything left undone. Old retention
+// note says what happened, for the user; err reports anything left undone, and is a
+// renameRefusedError when nothing was touched. Old retention
 // entries are only removed once everything else worked, so nothing loses its protection.
 func (s *server) renameLabel(ctx context.Context, rule db.Prompt, to string) (note string, err error) {
 	from := rule.LabelName
@@ -160,11 +173,11 @@ func (s *server) renameLabel(ctx context.Context, rule db.Prompt, to string) (no
 
 	accounts, err := s.store.ListAccounts(ctx)
 	if err != nil {
-		return "", fmt.Errorf("list accounts: %w", err)
+		return "", renameRefusedError("couldn't list accounts: " + err.Error())
 	}
 	prompts, err := s.store.ListPrompts(ctx)
 	if err != nil {
-		return "", fmt.Errorf("list rules: %w", err)
+		return "", renameRefusedError("couldn't list rules: " + err.Error())
 	}
 
 	var failed []string
@@ -187,15 +200,36 @@ func (s *server) renameLabel(ctx context.Context, rule db.Prompt, to string) (no
 			labels[account.ID], err = gmail.ListLabels(ctx, svc)
 		}
 		if err != nil {
-			fail(account.Email, err)
-			continue
+			slog.Error("rename label: read labels", "account_id", account.ID, "err", err)
+			return "", renameRefusedError("couldn't read the labels of " + account.Email)
 		}
 		services[account.ID] = svc
 	}
 
 	plan := planLabelRename(from, to, rule.ID, rule.AccountID, prompts, labels)
 	if plan.Refusal != "" {
-		return "label not renamed: " + plan.Refusal, nil
+		return "", renameRefusedError(plan.Refusal)
+	}
+
+	// Check every label in the way before deleting any, so a refusal changes nothing.
+	for accountID, inTheWay := range plan.InTheWay {
+		for _, l := range inTheWay {
+			n, err := gmail.LabelMessageCount(ctx, services[accountID], l.ID)
+			if err != nil {
+				slog.Error("rename label: count", "account_id", accountID, "label", l.Name, "err", err)
+				return "", renameRefusedError(fmt.Sprintf("couldn't check the label %q in %s", l.Name, emails[accountID]))
+			}
+			if n > 0 {
+				return "", renameRefusedError(fmt.Sprintf("%q already exists in %s and has %d email(s)", l.Name, emails[accountID], n))
+			}
+		}
+	}
+	for accountID, inTheWay := range plan.InTheWay {
+		for _, l := range inTheWay {
+			if err := gmail.DeleteLabel(ctx, services[accountID], l.ID); err != nil {
+				fail(emails[accountID], err)
+			}
+		}
 	}
 
 	for accountID, moving := range plan.Labels {

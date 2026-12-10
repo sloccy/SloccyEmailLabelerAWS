@@ -610,13 +610,22 @@ func (s *server) handleUpdatePrompt(w http.ResponseWriter, r *http.Request) {
 	// Before saving, so a scan in between is unlikely to create the new label first.
 	var note string
 	var renameErr error
+	var oldLabel string
 	if r.FormValue("rename_label") == "1" {
 		old, err := s.store.GetPrompt(ctx, id)
 		if err != nil {
 			renameErr = err
 		} else if old.LabelName != "" && f.LabelName != "" && old.LabelName != f.LabelName {
+			oldLabel = old.LabelName
 			note, renameErr = s.renameLabel(ctx, old, f.LabelName)
 		}
+	}
+
+	var refused renameRefusedError
+	var keptLabel string
+	if errors.As(renameErr, &refused) {
+		// Saving the new name anyway would create the label and block the next attempt.
+		keptLabel, f.LabelName = f.LabelName, oldLabel
 	}
 
 	err := s.store.UpdatePrompt(ctx, db.UpdatePromptParams{
@@ -644,6 +653,10 @@ func (s *server) handleUpdatePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.ensureLabelForAccounts(ctx, f.LabelName, f.AccountID) {
 		toast += ", but " + labelPendingMsg
+	}
+	if keptLabel != "" {
+		s.renderPromptsError(w, ctx, fmt.Sprintf("Label not renamed to %q: %s. The rule still uses %q.", keptLabel, refused, f.LabelName))
+		return
 	}
 	if renameErr != nil {
 		s.renderPromptsError(w, ctx, "Rule saved, but "+renameErr.Error())
