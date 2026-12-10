@@ -3,6 +3,7 @@ package gmail
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -467,5 +468,22 @@ func TestFetchEmailsOlderThanQuotesLabels(t *testing.T) {
 		if !strings.Contains(q, want) {
 			t.Errorf("query %q lacks %q", q, want)
 		}
+	}
+}
+
+func TestRenameLabel(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got = r.Method + " " + r.URL.Path + " " + string(body)
+		writeJSON(w, map[string]string{})
+	}))
+	t.Cleanup(srv.Close)
+
+	if err := RenameLabel(t.Context(), newTestClient(t, srv), "Label_7", "Bills"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got, "PATCH ") || !strings.HasSuffix(got, `/labels/Label_7 {"name":"Bills"}`) {
+		t.Errorf("request = %q", got)
 	}
 }

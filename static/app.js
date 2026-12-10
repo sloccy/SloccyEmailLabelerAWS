@@ -478,6 +478,14 @@ function bulkActionToggle(checkbox) {
   _toggleImproveWrap(row, '.bulk-improve-wrap', anyChecked);
 }
 
+// ---- Rule edit: offer to rename the label ----
+
+// defaultValue is the label the form was rendered with.
+function labelRenameToggle(input) {
+  const changed = input.defaultValue !== '' && input.value.trim() !== '' && input.value.trim() !== input.defaultValue;
+  input.parentElement.querySelector('.label-rename').classList.toggle('d-none', !changed);
+}
+
 // ---- Rule examples modal ----
 
 function filterExamples(button) {

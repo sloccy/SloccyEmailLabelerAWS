@@ -508,6 +508,12 @@ func (s *server) renderPromptsList(w http.ResponseWriter, ctx context.Context, a
 	s.fragmentResponse(w, "prompts_list.html", views, toast)
 }
 
+// renderPromptsError is renderPromptsList for something that didn't work.
+func (s *server) renderPromptsError(w http.ResponseWriter, ctx context.Context, toast string) {
+	views, _ := s.getPromptViews(ctx, "")
+	s.errorResponse(w, "prompts_list.html", views, toast)
+}
+
 func (s *server) handlePromptsList(w http.ResponseWriter, r *http.Request) {
 	s.renderPromptsList(w, r.Context(), r.URL.Query().Get("account_id"), "")
 }
@@ -601,7 +607,19 @@ func (s *server) handleUpdatePrompt(w http.ResponseWriter, r *http.Request) {
 
 	f := promptFieldsFromForm(r)
 
-	_ = s.store.UpdatePrompt(ctx, db.UpdatePromptParams{
+	// Before saving, so a scan in between is unlikely to create the new label first.
+	var note string
+	var renameErr error
+	if r.FormValue("rename_label") == "1" {
+		old, err := s.store.GetPrompt(ctx, id)
+		if err != nil {
+			renameErr = err
+		} else if old.LabelName != "" && f.LabelName != "" && old.LabelName != f.LabelName {
+			note, renameErr = s.renameLabel(ctx, old, f.LabelName)
+		}
+	}
+
+	err := s.store.UpdatePrompt(ctx, db.UpdatePromptParams{
 		Name:           f.Name,
 		Instructions:   f.Instructions,
 		LabelName:      f.LabelName,
@@ -614,9 +632,22 @@ func (s *server) handleUpdatePrompt(w http.ResponseWriter, r *http.Request) {
 		ID:             id,
 	})
 
+	if err != nil {
+		slog.Error("update prompt", "prompt_id", id, "err", err)
+		s.renderPromptsError(w, ctx, "Failed to save the rule")
+		return
+	}
+
 	toast := "Rule updated"
+	if note != "" {
+		toast += "; " + note
+	}
 	if !s.ensureLabelForAccounts(ctx, f.LabelName, f.AccountID) {
-		toast = "Rule updated, but " + labelPendingMsg
+		toast += ", but " + labelPendingMsg
+	}
+	if renameErr != nil {
+		s.renderPromptsError(w, ctx, "Rule saved, but "+renameErr.Error())
+		return
 	}
 	s.renderPromptsList(w, ctx, "", toast)
 }

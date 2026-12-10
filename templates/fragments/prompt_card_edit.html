@@ -14,7 +14,12 @@
             </div>
             <div>
               <label class="form-label">Gmail label</label>
-              <input type="text" class="form-control form-control-sm" name="label_name" value="{{.Prompt.LabelName}}">
+              <input type="text" class="form-control form-control-sm" name="label_name" value="{{.Prompt.LabelName}}" oninput="labelRenameToggle(this)">
+              {{/* Hidden until the label differs; off the page it has nothing to do. */}}
+              <div class="form-check mt-1 d-none label-rename">
+                <input class="form-check-input" type="checkbox" name="rename_label" value="1" id="ea-rename-{{.Prompt.ID}}" checked>
+                <label class="form-check-label small" for="ea-rename-{{.Prompt.ID}}">Rename the existing Gmail label</label>
+              </div>
             </div>
           </div>
           <div class="mb-3">
