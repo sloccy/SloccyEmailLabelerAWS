@@ -128,58 +128,6 @@ func TestBulkVerdictsAndPlan_ApplyAndRemoveSameRuleIgnored(t *testing.T) {
 	}
 }
 
-func TestBuildPromptExamples(t *testing.T) {
-	verdicts := map[int64]exampleVerdict{
-		5: {Verdict: db.VerdictConfirmedPositive, Missed: true},
-		7: {Verdict: db.VerdictConfirmedPositive},
-	}
-	promptByID := map[int64]db.Prompt{
-		5: {ID: 5, CurrentVersionID: 42},
-		7: {ID: 7}, // no version yet — should stamp 0, not panic on a missing entry's zero value
-	}
-	got := buildPromptExamples(1, "msg1", "a@example.com", "Hello", "excerpt", "my note", verdicts, promptByID)
-	if len(got) != 2 {
-		t.Fatalf("got %d examples, want 2: %+v", len(got), got)
-	}
-	byPrompt := map[int64]db.PromptExample{}
-	for _, ex := range got {
-		byPrompt[ex.PromptID] = ex
-		if ex.AccountID != 1 || ex.MessageID != "msg1" || ex.Sender != "a@example.com" ||
-			ex.Subject != "Hello" || ex.BodyExcerpt != "excerpt" || ex.Note != "my note" {
-			t.Errorf("example metadata mismatch: %+v", ex)
-		}
-	}
-	if byPrompt[5].Verdict != db.VerdictConfirmedPositive || !byPrompt[5].Missed {
-		t.Errorf("prompt 5 = %+v, want confirmed_positive, Missed=true", byPrompt[5])
-	}
-	if byPrompt[7].Verdict != db.VerdictConfirmedPositive || byPrompt[7].Missed {
-		t.Errorf("prompt 7 = %+v, want confirmed_positive, Missed=false", byPrompt[7])
-	}
-	if byPrompt[5].PromptVersionID != 42 {
-		t.Errorf("prompt 5 PromptVersionID = %d, want 42 (stamped from promptByID.CurrentVersionID)", byPrompt[5].PromptVersionID)
-	}
-	if byPrompt[7].PromptVersionID != 0 {
-		t.Errorf("prompt 7 PromptVersionID = %d, want 0 (no version recorded yet)", byPrompt[7].PromptVersionID)
-	}
-}
-
-func TestBuildPromptExamples_MissingPromptFromMapStampsZero(t *testing.T) {
-	// Defensive: shouldn't happen (the caller builds promptByID from the same prompts the
-	// verdict map came from), but a promptID absent from the map must degrade to "no
-	// version," not panic on a missing map entry.
-	verdicts := map[int64]exampleVerdict{99: {Verdict: db.VerdictConfirmedPositive, Missed: true}}
-	got := buildPromptExamples(1, "msg1", "a", "b", "c", "d", verdicts, map[int64]db.Prompt{})
-	if len(got) != 1 || got[0].PromptVersionID != 0 {
-		t.Errorf("got %+v, want one example with PromptVersionID=0", got)
-	}
-}
-
-func TestBuildPromptExamples_EmptyVerdictsProducesNil(t *testing.T) {
-	if got := buildPromptExamples(1, "msg1", "a", "b", "c", "d", nil, nil); got != nil {
-		t.Errorf("expected nil for empty verdicts, got %+v", got)
-	}
-}
-
 // fakeVersionObserver records every IncrementVersionObservedBy call, keyed by
 // (promptID, versionID, kind), for TestIncrementVersionObservedFor to assert against.
 type fakeVersionObserver struct {

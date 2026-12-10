@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"net/http"
@@ -134,20 +135,25 @@ func exampleTriggerKind(ex db.PromptExample) string {
 // handful of writes here instead of up to 50. Best-effort and fire-and-forget by design
 // (matches IncrementVersionObservedBy's own doc comment) — bookkeeping for a future improve
 // round must never be able to slow down or fail a correction the user is actively waiting on.
-func incrementVersionObservedFor(ctx context.Context, store versionObserver, examples []db.PromptExample) {
+func incrementVersionObservedFor(ctx context.Context, store versionObserver, examples []db.PromptExample, superseded ...db.PromptExample) {
 	type versionKind struct {
 		promptID, versionID int64
 		kind                string
 	}
 	counts := make(map[versionKind]int64, len(examples))
-	for _, ex := range examples {
-		kind := exampleTriggerKind(ex)
-		if kind == "" {
+	add := func(rows []db.PromptExample, n int64) {
+		for _, ex := range rows {
+			if kind := exampleTriggerKind(ex); kind != "" {
+				counts[versionKind{ex.PromptID, ex.PromptVersionID, kind}] += n
+			}
+		}
+	}
+	add(examples, 1)
+	add(superseded, -1)
+	for k, n := range counts {
+		if n == 0 {
 			continue
 		}
-		counts[versionKind{ex.PromptID, ex.PromptVersionID, kind}]++
-	}
-	for k, n := range counts {
 		store.IncrementVersionObservedBy(ctx, k.promptID, k.versionID, k.kind, n)
 	}
 }
@@ -158,35 +164,149 @@ type versionObserver interface {
 	IncrementVersionObservedBy(ctx context.Context, promptID, versionID int64, kind string, n int64)
 }
 
-// buildPromptExamples turns a promptID->exampleVerdict map into example rows ready for
-// InsertPromptExamples. Every row from one recategorization shares the same email metadata
-// (account/message/sender/subject/excerpt/note) — they all describe the same underlying
-// review, just from a different rule's point of view. promptByID stamps each example
-// with the rule's CurrentVersionID — which text actually produced this verdict — so a
-// later improve round can attribute a recurring problem to the version that caused it (see
-// db.PromptExample.PromptVersionID/Recurred). A promptID missing from promptByID (shouldn't
-// happen — the caller builds it from the same prompts the verdict map was computed against)
-// just stamps 0, same as a pre-ledger example.
-func buildPromptExamples(accountID int64, messageID, sender, subject, excerpt, note string, verdicts map[int64]exampleVerdict, promptByID map[int64]db.Prompt) []db.PromptExample {
-	if len(verdicts) == 0 {
-		return nil
+// supersede folds one review of an email into the examples earlier reviews of that same
+// email left behind. A later review replaces an earlier one, and Missed is always measured
+// against what the model originally said, not against the state a previous correction left:
+// changing your mind back must read as "the rule had it right", not as a second mistake.
+// The original verdict is recoverable from the oldest example, since Missed records whether
+// the model disagreed with it.
+//
+// base carries the email's details for the rows written; verdicts is what this review says
+// on its own; final is which rules match once it's applied; prior is every stored example
+// for this email. It returns the rows to write, the rows they replace, and the rules whose
+// final state agrees with the model.
+func supersede(base db.PromptExample, verdicts map[int64]exampleVerdict, final map[int64]bool, prior []db.PromptExample, promptByID map[int64]db.Prompt) (write, remove []db.PromptExample, agreed map[int64]bool) {
+	agreed = make(map[int64]bool)
+	byPrompt := make(map[int64][]db.PromptExample)
+	for _, ex := range prior {
+		byPrompt[ex.PromptID] = append(byPrompt[ex.PromptID], ex)
 	}
-	examples := make([]db.PromptExample, 0, len(verdicts))
-	for promptID, v := range verdicts {
-		examples = append(examples, db.PromptExample{
-			PromptID:        promptID,
-			AccountID:       accountID,
-			MessageID:       messageID,
-			Verdict:         v.Verdict,
-			Missed:          v.Missed,
-			Sender:          sender,
-			Subject:         subject,
-			BodyExcerpt:     excerpt,
-			Note:            note,
-			PromptVersionID: promptByID[promptID].CurrentVersionID,
-		})
+	row := func(pid int64, verdict string, missed bool, versionID int64) db.PromptExample {
+		ex := base
+		ex.PromptID, ex.Verdict, ex.Missed, ex.PromptVersionID = pid, verdict, missed, versionID
+		return ex
 	}
-	return examples
+
+	for pid, v := range verdicts {
+		if len(byPrompt[pid]) == 0 {
+			write = append(write, row(pid, v.Verdict, v.Missed, promptByID[pid].CurrentVersionID))
+			agreed[pid] = !v.Missed
+		}
+	}
+
+	for pid, rows := range byPrompt {
+		slices.SortFunc(rows, func(a, b db.PromptExample) int { return cmp.Compare(a.ID, b.ID) })
+		oldest, newest := rows[0], rows[len(rows)-1]
+		original := (oldest.Verdict == db.VerdictConfirmedPositive) != oldest.Missed
+		want := final[pid]
+		verdict := db.VerdictConfirmedNegative
+		if want {
+			verdict = db.VerdictConfirmedPositive
+		}
+		missed := want != original
+		agreed[pid] = !missed
+
+		_, reviewed := verdicts[pid]
+		if !reviewed && len(rows) == 1 && newest.Verdict == verdict && newest.Missed == missed {
+			continue // already says the right thing
+		}
+		// A resolved row with this verdict has already been built into the rule; writing a
+		// fresh one would look like the problem had come back.
+		resolved := false
+		for _, ex := range rows {
+			if ex.ResolvedBySuggestionID != nil && ex.Verdict == verdict {
+				resolved = true
+				continue
+			}
+			remove = append(remove, ex)
+		}
+		if resolved || (!want && !original) {
+			continue
+		}
+		ex := row(pid, verdict, missed, oldest.PromptVersionID)
+		ex.Sender = cmp.Or(ex.Sender, newest.Sender)
+		ex.Subject = cmp.Or(ex.Subject, newest.Subject)
+		ex.BodyExcerpt = cmp.Or(ex.BodyExcerpt, newest.BodyExcerpt)
+		ex.Note = cmp.Or(ex.Note, newest.Note)
+		write = append(write, ex)
+	}
+	return write, remove, agreed
+}
+
+// messageReview is one email's review as recordReviews takes it — see supersede for what
+// the fields mean.
+type messageReview struct {
+	base     db.PromptExample
+	verdicts map[int64]exampleVerdict
+	final    map[int64]bool
+}
+
+// priorExamples returns the stored examples for one account's messages, keyed by message ID.
+// A failed read is logged and treated as no history.
+func (s *server) priorExamples(ctx context.Context, accountID int64, prompts []db.Prompt, messageIDs []string) map[string][]db.PromptExample {
+	ids := make([]int64, len(prompts))
+	for i, p := range prompts {
+		ids[i] = p.ID
+	}
+	prior, err := s.store.ListExamplesForMessages(ctx, ids, accountID, messageIDs)
+	if err != nil {
+		slog.Error("review: read earlier examples", "account_id", accountID, "err", err)
+	}
+	return prior
+}
+
+// recordReviews stores the examples for a set of reviewed emails, replacing what earlier
+// reviews of them recorded, and keeps the version counters and improve queue in step. Every
+// review path (recategorize and confirm, single and bulk) goes through here. It returns the
+// rules that agreed with the model on at least one email and those that missed on at least
+// one.
+func (s *server) recordReviews(ctx context.Context, promptByID map[int64]db.Prompt, reviews []messageReview, prior map[string][]db.PromptExample) (agreed, missed map[int64]bool) {
+	agreed, missed = map[int64]bool{}, map[int64]bool{}
+	var write, remove []db.PromptExample
+	for _, r := range reviews {
+		w, rm, ok := supersede(r.base, r.verdicts, r.final, prior[r.base.MessageID], promptByID)
+		write = append(write, w...)
+		remove = append(remove, rm...)
+		for pid, good := range ok {
+			if good {
+				agreed[pid] = true
+			} else {
+				missed[pid] = true
+			}
+		}
+	}
+
+	// Insert before deleting, so a failure can't lose the record altogether.
+	if err := s.store.InsertPromptExamples(ctx, write); err != nil {
+		slog.Error("review: insert prompt examples", "err", err)
+		return agreed, missed
+	}
+	if err := s.store.DeletePromptExamples(ctx, remove); err != nil {
+		slog.Error("review: delete superseded examples", "err", err)
+	}
+	incrementVersionObservedFor(ctx, s.store, write, remove...)
+
+	// A correction that has been taken back no longer calls for improving the rule.
+	type ruleEmail struct {
+		promptID  int64
+		messageID string
+	}
+	stillMissed := make(map[ruleEmail]bool)
+	key := func(ex db.PromptExample) ruleEmail { return ruleEmail{ex.PromptID, ex.MessageID} }
+	for _, ex := range write {
+		if ex.Missed {
+			stillMissed[key(ex)] = true
+		}
+	}
+	for _, ex := range remove {
+		if ex.Missed && !stillMissed[key(ex)] {
+			stillMissed[key(ex)] = true // handled; don't repeat
+			if err := s.store.RemoveFromImproveQueue(ctx, ex.PromptID, ex.MessageID); err != nil {
+				slog.Error("review: remove from improve queue", "prompt_id", ex.PromptID, "err", err)
+			}
+		}
+	}
+	return agreed, missed
 }
 
 func (s *server) handleRecategorizeForm(w http.ResponseWriter, r *http.Request) {
@@ -292,6 +412,7 @@ func (s *server) handleRecategorize(w http.ResponseWriter, r *http.Request) {
 	// the corpus AI prompt improvement now draws from (selectExamplesForImprove,
 	// improve.go), instead of seeing only whatever single email triggered the current round.
 	verdicts := singleRecategorizeVerdicts(allPromptIDs, currentIDs, requested)
+	prior := s.priorExamples(ctx, row.AccountID, allPrompts, []string{row.MessageID})
 	var msg gmail.Message
 	haveMsg := false
 	if svc != nil && len(verdicts) > 0 {
@@ -307,20 +428,17 @@ func (s *server) handleRecategorize(w http.ResponseWriter, r *http.Request) {
 			slog.Error("recategorize: fetch message for examples", "err", err)
 		}
 	}
-	if len(verdicts) > 0 && haveMsg {
-		sender, subject := msg.Sender, msg.Subject
-		if sender == "" {
-			sender = row.Sender
+	if (len(verdicts) > 0 && haveMsg) || len(prior[row.MessageID]) > 0 {
+		base := db.PromptExample{
+			AccountID: row.AccountID, MessageID: row.MessageID, Note: note,
+			Sender: cmp.Or(msg.Sender, row.Sender), Subject: cmp.Or(msg.Subject, row.Subject),
+			BodyExcerpt: gmail.CollapseExcerpt(msg.Body, db.ExampleExcerptRunes),
 		}
-		if subject == "" {
-			subject = row.Subject
+		agreed, _ := s.recordReviews(ctx, promptByID, []messageReview{{base, verdicts, requested}}, prior)
+		// Nothing to improve where the model turned out to be right.
+		for pid := range agreed {
+			delete(improveSet, pid)
 		}
-		examples := buildPromptExamples(row.AccountID, row.MessageID, sender, subject,
-			gmail.CollapseExcerpt(msg.Body, db.ExampleExcerptRunes), note, verdicts, promptByID)
-		if err := s.store.InsertPromptExamples(ctx, examples); err != nil {
-			slog.Error("recategorize: insert prompt examples", "err", err)
-		}
-		incrementVersionObservedFor(ctx, s.store, examples)
 	}
 
 	// Rewrite history so it mirrors the post-correction labeling state
@@ -433,11 +551,11 @@ func (s *server) confirmCategorization(ctx context.Context, accountID int64, mes
 		}
 	}
 
-	examples := buildPromptExamples(accountID, messageID, sender, subject, excerpt, "", verdicts, promptByID)
-	if err := s.store.InsertPromptExamples(ctx, examples); err != nil {
-		slog.Error("confirm categorization: insert prompt examples", "err", err)
+	base := db.PromptExample{
+		AccountID: accountID, MessageID: messageID, Sender: sender, Subject: subject, BodyExcerpt: excerpt,
 	}
-	incrementVersionObservedFor(ctx, s.store, examples)
+	s.recordReviews(ctx, promptByID, []messageReview{{base, verdicts, currentIDs}},
+		s.priorExamples(ctx, accountID, allPrompts, []string{messageID}))
 }
 
 // applyRecategorizeToGmail pushes an add/remove prompt diff to Gmail for messageIDs: it

@@ -1309,7 +1309,7 @@ func (s *Store) IncrementVersionObserved(ctx context.Context, promptID, versionI
 	s.IncrementVersionObservedBy(ctx, promptID, versionID, kind, 1)
 }
 
-// IncrementVersionObservedBy adds n (rather than a fixed 1) to the false_positive/
+// IncrementVersionObservedBy adds n, which is negative when corrections are withdrawn, to the false_positive/
 // false_negative observed counter for one prompt version — lets a caller that's already
 // aggregated several Missed examples sharing the same (promptID, versionID, kind) issue one
 // ADD update for the total instead of one UpdateItem per example (see
@@ -1317,7 +1317,7 @@ func (s *Store) IncrementVersionObserved(ctx context.Context, promptID, versionI
 // example's (Verdict, Missed) pair to the TriggerKind* value passed here — a plain
 // affirmation, Missed == false, never reaches this function at all).
 func (s *Store) IncrementVersionObservedBy(ctx context.Context, promptID, versionID int64, kind string, n int64) {
-	if versionID == 0 || n <= 0 {
+	if versionID == 0 || n == 0 {
 		return
 	}
 	var attr string
@@ -2475,6 +2475,31 @@ func (s *Store) ListExamplesByVerdict(ctx context.Context, promptID int64, verdi
 	return result, nil
 }
 
+// ListExamplesForMessages returns the examples recorded for the given messages of one
+// account under any of promptIDs, keyed by message ID. One pass over each prompt's
+// partition however many messages are asked about; reviews are paced by a human, and the
+// daily prune bounds the partitions. Consistently read, so that a review made moments after
+// another still sees it.
+func (s *Store) ListExamplesForMessages(ctx context.Context, promptIDs []int64, accountID int64, messageIDs []string) (map[string][]PromptExample, error) {
+	want := make(map[string]bool, len(messageIDs))
+	for _, mid := range messageIDs {
+		want[mid] = true
+	}
+	out := make(map[string][]PromptExample)
+	for _, pid := range promptIDs {
+		items, err := s.queryPartition(ctx, pkExample(pid), func(in *dynamodb.QueryInput) { in.ConsistentRead = new(true) })
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			if ex := itemToPromptExample(it); ex.AccountID == accountID && want[ex.MessageID] {
+				out[ex.MessageID] = append(out[ex.MessageID], ex)
+			}
+		}
+	}
+	return out, nil
+}
+
 // CountExamplesByVerdict returns per-verdict counts for a prompt's example corpus (UI
 // badges). Select: COUNT reads only key attributes, not full items; paginates like queryAll
 // since a single Query page caps at ~1MB and a long-lived rule could exceed that.
@@ -2560,9 +2585,17 @@ func mergeQueueEntry(existing ImproveQueueEntry, promptID int64, ref QueuedEmail
 		out.CreatedAt = now
 	}
 	out.UpdatedAt = now
-	out.FlaggedCount++
 
-	out.Emails = append([]QueuedEmailRef{ref}, out.Emails...)
+	// Flagging the same email again replaces its entry rather than counting it twice.
+	kept := slices.Clone(out.Emails)
+	if ref.MessageID != "" {
+		kept = slices.DeleteFunc(kept, func(r QueuedEmailRef) bool { return r.MessageID == ref.MessageID })
+	}
+	if len(kept) == len(out.Emails) {
+		out.FlaggedCount++
+	}
+
+	out.Emails = append([]QueuedEmailRef{ref}, kept...)
 	if len(out.Emails) > queuedEmailDisplayCap {
 		out.Emails = out.Emails[:queuedEmailDisplayCap]
 	}
@@ -2574,6 +2607,42 @@ func mergeQueueEntry(existing ImproveQueueEntry, promptID int64, ref QueuedEmail
 		}
 	}
 	return out
+}
+
+// dropQueuedEmail removes messageID's flag from entry, reporting whether it was there.
+// Only the capped display list is searchable, so a flag that has fallen off it stays counted.
+func dropQueuedEmail(entry ImproveQueueEntry, messageID string) (ImproveQueueEntry, bool) {
+	kept := slices.DeleteFunc(slices.Clone(entry.Emails), func(r QueuedEmailRef) bool { return r.MessageID == messageID })
+	if len(kept) == len(entry.Emails) {
+		return entry, false
+	}
+	entry.FlaggedCount -= int64(len(entry.Emails) - len(kept))
+	entry.Emails = kept
+	return entry, true
+}
+
+// RemoveFromImproveQueue withdraws one email's flag from promptID's queue entry, deleting
+// the entry when nothing is left on it.
+func (s *Store) RemoveFromImproveQueue(ctx context.Context, promptID int64, messageID string) error {
+	existing, err := s.GetImproveQueueEntry(ctx, promptID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	entry, found := dropQueuedEmail(existing, messageID)
+	if !found {
+		return nil
+	}
+	if entry.FlaggedCount <= 0 {
+		return s.DeleteImproveQueueEntry(ctx, promptID)
+	}
+	_, err = s.ddb.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: aws.String(s.table),
+		Item:      keyedItem(entry, "IMPROVE_QUEUE", padID(promptID), 0),
+	})
+	return err
 }
 
 // EnqueueImprove folds one flagged email into promptID's queue entry, creating it if this

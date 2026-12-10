@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -263,8 +264,8 @@ func (s *server) handleBulkRecategorize(w http.ResponseWriter, r *http.Request) 
 	defer excerptCancel()
 
 	promptByID := make(map[int64]db.Prompt)
-	var allExamples []db.PromptExample
 	var allCorrections []db.InsertEmailCorrectionParams
+	agreed, missed := map[int64]bool{}, map[int64]bool{}
 
 	for accountID, messageIDs := range byAccount {
 		account, err := s.store.GetAccount(ctx, accountID)
@@ -327,7 +328,6 @@ func (s *server) handleBulkRecategorize(w http.ResponseWriter, r *http.Request) 
 		excerpts := fetchExcerptsBounded(excerptCtx, svc, needExcerpt, s.cfg.ClassifyConcurrency)
 
 		for _, mid := range needExcerpt {
-			st := state[mid]
 			allCorrections = append(allCorrections, db.InsertEmailCorrectionParams{
 				AccountID:      accountID,
 				MessageID:      mid,
@@ -335,9 +335,26 @@ func (s *server) handleBulkRecategorize(w http.ResponseWriter, r *http.Request) 
 				RemovedPrompts: removedCSV,
 				Note:           note,
 			})
-			examples := buildPromptExamples(accountID, mid, st.Sender, st.Subject, excerpts[mid], note, perMessageVerdicts[mid], promptByID)
-			allExamples = append(allExamples, examples...)
 		}
+
+		// Every planned message, not just those with a verdict: an earlier review of one
+		// may need replacing even when this action changes nothing about it.
+		prior := s.priorExamples(ctx, accountID, prompts, messageIDs)
+		reviews := make([]messageReview, 0, len(plans))
+		for _, plan := range plans {
+			final := idSet(plan.KeptIDs)
+			for _, p := range plan.AddedPrompts {
+				final[p.ID] = true
+			}
+			base := db.PromptExample{
+				AccountID: accountID, MessageID: plan.MessageID, Note: note,
+				Sender: plan.Sender, Subject: plan.Subject, BodyExcerpt: excerpts[plan.MessageID],
+			}
+			reviews = append(reviews, messageReview{base, perMessageVerdicts[plan.MessageID], final})
+		}
+		ok, wrong := s.recordReviews(ctx, promptByID, reviews, prior)
+		maps.Copy(agreed, ok)
+		maps.Copy(missed, wrong)
 	}
 
 	// Batched across the whole action, not per account or per message — see
@@ -349,19 +366,17 @@ func (s *server) handleBulkRecategorize(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	if len(allExamples) > 0 {
-		if err := s.store.InsertPromptExamples(ctx, allExamples); err != nil {
-			slog.Error("bulk recategorize: insert prompt examples", "err", err)
-		}
-		incrementVersionObservedFor(ctx, s.store, allExamples)
-	}
-
 	// Queue one entry per flagged rule, not per email — the corpus (just written above)
 	// already carries every touched message's examples, so a rule's queue entry needs
 	// nothing email-specific either; the improve worker reads the corpus fresh via
 	// selectExamplesForImprove once Start is pressed (see db.ImproveQueueEntry's doc
 	// comment). No single email to give as a ref (a bulk action touches many), so the queue
 	// card gets the same synthetic subject the suggestion row used to carry.
+	for pid := range agreed {
+		if !missed[pid] {
+			delete(improveSet, pid) // the model had every selected email right
+		}
+	}
 	s.enqueueImproveFlags(ctx, improveSet, applyIDs, "", "", fmt.Sprintf("Bulk recategorization (%d emails)", len(selections)), note)
 
 	setHxTrigger(w, map[string]any{
@@ -406,8 +421,6 @@ func (s *server) handleBulkConfirmCategorization(w http.ResponseWriter, r *http.
 	excerptCtx, excerptCancel := context.WithTimeout(ctx, bulkExcerptBudget)
 	defer excerptCancel()
 
-	var allExamples []db.PromptExample
-
 	for accountID, messageIDs := range byAccount {
 		account, err := s.store.GetAccount(ctx, accountID)
 		if err != nil {
@@ -441,22 +454,19 @@ func (s *server) handleBulkConfirmCategorization(w http.ResponseWriter, r *http.
 			slog.Error("bulk confirm: gmail service", "account_id", accountID, "err", err)
 		}
 
+		reviews := make([]messageReview, 0, len(messageIDs))
 		for _, mid := range messageIDs {
 			st, ok := state[mid]
 			if !ok {
 				continue
 			}
 			verdicts := singleRecategorizeVerdicts(allPromptIDs, st.CurrentPromptIDs, st.CurrentPromptIDs)
-			examples := buildPromptExamples(accountID, mid, st.Sender, st.Subject, excerpts[mid], "", verdicts, promptByID)
-			allExamples = append(allExamples, examples...)
+			base := db.PromptExample{
+				AccountID: accountID, MessageID: mid, Sender: st.Sender, Subject: st.Subject, BodyExcerpt: excerpts[mid],
+			}
+			reviews = append(reviews, messageReview{base, verdicts, st.CurrentPromptIDs})
 		}
-	}
-
-	if len(allExamples) > 0 {
-		if err := s.store.InsertPromptExamples(ctx, allExamples); err != nil {
-			slog.Error("bulk confirm: insert prompt examples", "err", err)
-		}
-		incrementVersionObservedFor(ctx, s.store, allExamples)
+		s.recordReviews(ctx, promptByID, reviews, s.priorExamples(ctx, accountID, prompts, messageIDs))
 	}
 
 	setHxTrigger(w, map[string]any{

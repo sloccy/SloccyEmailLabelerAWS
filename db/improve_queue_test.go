@@ -58,8 +58,8 @@ func TestMergeQueueEntry_RepeatedFlagsCollapseToOneEntry(t *testing.T) {
 // while FlaggedCount keeps counting past it — display samples, not the source of truth.
 func TestMergeQueueEntry_EmailsCapped(t *testing.T) {
 	entry := ImproveQueueEntry{}
-	for range queuedEmailDisplayCap + 5 {
-		entry = mergeQueueEntry(entry, 5, QueuedEmailRef{MessageID: "m"}, "", "2026-09-10 12:00:00")
+	for i := range queuedEmailDisplayCap + 5 {
+		entry = mergeQueueEntry(entry, 5, QueuedEmailRef{MessageID: fmt.Sprintf("m%d", i)}, "", "2026-09-10 12:00:00")
 	}
 	if entry.FlaggedCount != int64(queuedEmailDisplayCap+5) {
 		t.Errorf("FlaggedCount = %d, want %d (uncapped)", entry.FlaggedCount, queuedEmailDisplayCap+5)
@@ -86,5 +86,21 @@ func TestMergeQueueEntry_NotesDedupedAndCapped(t *testing.T) {
 	}
 	if len(entry.Notes) != queuedNoteDisplayCap {
 		t.Errorf("len(Notes) = %d, want %d (capped)", len(entry.Notes), queuedNoteDisplayCap)
+	}
+}
+
+func TestQueueEntryRepeatAndWithdraw(t *testing.T) {
+	entry := mergeQueueEntry(ImproveQueueEntry{}, 5, QueuedEmailRef{MessageID: "m1"}, "", "t")
+	entry = mergeQueueEntry(entry, 5, QueuedEmailRef{MessageID: "m2"}, "", "t")
+	entry = mergeQueueEntry(entry, 5, QueuedEmailRef{MessageID: "m1"}, "", "t")
+	if entry.FlaggedCount != 2 || len(entry.Emails) != 2 || entry.Emails[0].MessageID != "m1" {
+		t.Fatalf("repeat flag: %+v", entry)
+	}
+	entry, found := dropQueuedEmail(entry, "m1")
+	if !found || entry.FlaggedCount != 1 || len(entry.Emails) != 1 || entry.Emails[0].MessageID != "m2" {
+		t.Errorf("withdraw: found=%v %+v", found, entry)
+	}
+	if _, found := dropQueuedEmail(entry, "nope"); found {
+		t.Error("withdrawing an unflagged email should report false")
 	}
 }
