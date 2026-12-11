@@ -1,6 +1,6 @@
 module github.com/sloccy/ollamail-aws
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/aws/aws-lambda-go v1.54.0
@@ -15,7 +15,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.69.5
 	github.com/aws/smithy-go v1.27.6
 	github.com/coreos/go-oidc/v3 v3.19.0
-	github.com/go-jose/go-jose/v4 v4.1.4
+	github.com/go-jose/go-jose/v4 v4.1.9
 	golang.org/x/oauth2 v0.36.0
 )
 
