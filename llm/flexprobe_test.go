@@ -41,8 +41,9 @@ func TestMarkProbedFlex(t *testing.T) {
 			"denied":      &types.AccessDeniedException{},
 		},
 	}
-	opts := []ModelOption{{ID: "unsupported"}, {ID: "supported"}, {ID: "timeout"}, {ID: "denied"}, {ID: "success"}, {ID: "listed", Flex: true}}
-	(&Client{br: fake}).markProbedFlex(context.Background(), opts)
+	opts := []ModelOption{{ID: "unsupported"}, {ID: "supported"}, {ID: "timeout"}, {ID: "denied"}, {ID: "success"}, {ID: "listed", Flex: true}, {ID: "priced"}}
+	unlisted := map[string]bool{"unsupported": true, "supported": true, "timeout": true, "denied": true, "success": true, "listed": true}
+	(&Client{br: fake}).markProbedFlex(context.Background(), opts, unlisted)
 
 	want := map[string]bool{"supported": true, "listed": true}
 	for _, o := range opts {
@@ -52,6 +53,9 @@ func TestMarkProbedFlex(t *testing.T) {
 	}
 	if fake.called["listed"] {
 		t.Error("probed a model the Price List already marks flex")
+	}
+	if fake.called["priced"] {
+		t.Error("probed a model the price catalogs already list")
 	}
 }
 

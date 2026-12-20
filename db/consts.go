@@ -65,6 +65,7 @@ const (
 	attrAccountID = "accountId"
 	attrLabelName = "labelName"
 	attrCreatedAt = "createdAt"
+	attrVal       = "val"
 
 	exprPK        = ":pk"
 	exprStatus    = ":st"

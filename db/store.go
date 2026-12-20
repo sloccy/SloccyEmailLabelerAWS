@@ -452,16 +452,45 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 	if item == nil {
 		return "", fmt.Errorf("setting not found: %s", key)
 	}
-	return getStr(item, "val"), nil
+	return getStr(item, attrVal), nil
 }
 
 func (s *Store) SetSetting(ctx context.Context, arg SetSettingParams) error {
 	_, err := s.ddb.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName: aws.String(s.table),
 		Item: map[string]types.AttributeValue{
-			"PK":  sv("META"),
-			"SK":  sv("SETTING#" + arg.Key),
-			"val": sv(arg.Value),
+			"PK":    sv("META"),
+			"SK":    sv("SETTING#" + arg.Key),
+			attrVal: sv(arg.Value),
+		},
+	})
+	return err
+}
+
+// GetModelCache returns the cached Bedrock model list and when it was fetched; val is ""
+// if nothing is cached.
+func (s *Store) GetModelCache(ctx context.Context) (val string, fetchedAt time.Time, err error) {
+	item, err := s.getKeyedItem(ctx, "META", "CACHE#models")
+	if err != nil || item == nil {
+		return "", time.Time{}, err
+	}
+	fetchedAt, err = time.Parse(time.RFC3339, getStr(item, "fetchedAt"))
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("model cache fetchedAt: %w", err)
+	}
+	return getStr(item, attrVal), fetchedAt, nil
+}
+
+// PutModelCache stores the model list. Its SK is outside "SETTING#" so it never shows up
+// in GetAllSettings or a config export.
+func (s *Store) PutModelCache(ctx context.Context, val string, fetchedAt time.Time) error {
+	_, err := s.ddb.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: aws.String(s.table),
+		Item: map[string]types.AttributeValue{
+			"PK":        sv("META"),
+			"SK":        sv("CACHE#models"),
+			attrVal:     sv(val),
+			"fetchedAt": sv(fetchedAt.UTC().Format(time.RFC3339)),
 		},
 	})
 	return err
@@ -472,9 +501,9 @@ func (s *Store) SeedSetting(key, value string) error {
 		TableName:           aws.String(s.table),
 		ConditionExpression: aws.String("attribute_not_exists(PK)"),
 		Item: map[string]types.AttributeValue{
-			"PK":  sv("META"),
-			"SK":  sv("SETTING#" + key),
-			"val": sv(value),
+			"PK":    sv("META"),
+			"SK":    sv("SETTING#" + key),
+			attrVal: sv(value),
 		},
 	})
 	if err != nil {
@@ -501,7 +530,7 @@ func (s *Store) GetAllSettings(ctx context.Context) ([]Setting, error) {
 	items := make([]Setting, 0, len(out.Items))
 	for _, it := range out.Items {
 		key := strings.TrimPrefix(getStr(it, "SK"), "SETTING#")
-		items = append(items, Setting{Key: key, Value: getStr(it, "val")})
+		items = append(items, Setting{Key: key, Value: getStr(it, attrVal)})
 	}
 	return items, nil
 }

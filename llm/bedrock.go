@@ -258,16 +258,16 @@ const (
 
 // ModelOption is one entry in the model-selection dropdown.
 type ModelOption struct {
-	ID                  string  // value sent to Bedrock (modelId or inferenceProfileId)
-	Label               string  // human-readable display name
-	InputCostPer1M      float64 // standard on-demand input price per 1M tokens; CostUnknown if unpriced
-	OutputCostPer1M     float64 // standard on-demand output price per 1M tokens; CostUnknown if unpriced
-	FlexCostPer1M       float64 // flex-tier input price per 1M tokens; CostUnknown if unpriced or not flex-capable
-	FlexOutputCostPer1M float64 // flex-tier output price per 1M tokens; CostUnknown if unpriced or not flex-capable
+	ID                  string  `json:"id"`                  // value sent to Bedrock (modelId or inferenceProfileId)
+	Label               string  `json:"label"`               // human-readable display name
+	InputCostPer1M      float64 `json:"inputCostPer1M"`      // standard on-demand input price per 1M tokens; CostUnknown if unpriced
+	OutputCostPer1M     float64 `json:"outputCostPer1M"`     // standard on-demand output price per 1M tokens; CostUnknown if unpriced
+	FlexCostPer1M       float64 `json:"flexCostPer1M"`       // flex-tier input price per 1M tokens; CostUnknown if unpriced or not flex-capable
+	FlexOutputCostPer1M float64 `json:"flexOutputCostPer1M"` // flex-tier output price per 1M tokens; CostUnknown if unpriced or not flex-capable
 	// ProfileRegion is the cross-region inference-profile geography ("us", "global", "eu",
 	// "apac", "us-gov"), or "" for a bare/single-datacenter foundation-model id.
-	ProfileRegion string
-	Flex          bool // true when the Price List has a flex-tier SKU or a runtime probe accepts the tier
+	ProfileRegion string `json:"profileRegion"`
+	Flex          bool   `json:"flex"` // true when the Price List has a flex-tier SKU or a runtime probe accepts the tier
 }
 
 // converseAPI is the subset of *bedrockruntime.Client used for chat calls. Narrowing to
@@ -1955,7 +1955,7 @@ func profileRegion(id string) string {
 // "us.", "global.", "eu.", "apac.", "us-gov.", or whatever AWS adds next; see
 // ModelOption.ProfileRegion). Image, embedding, and other non-text models (e.g.
 // stability.*, *embed*) are excluded. ModelOption.Flex marks flex-tier eligibility per the
-// AWS Price List API, or failing that a runtime probe (see probeFlex). Callers decide their own geo policy from ProfileRegion/Flex — e.g.
+// AWS Price List API, or for models it doesn't list, a runtime probe (see probeFlex). Callers decide their own geo policy from ProfileRegion/Flex — e.g.
 // the Settings UI restricts Standard to "" (bare/single-datacenter)/"us"/"global" but lets
 // Flex use any geography, since flex-eligible families currently have no "us." profile at
 // all (see dynamic-sources-only project memory). Sorted cheapest input cost first, unpriced
@@ -1963,6 +1963,7 @@ func profileRegion(id string) string {
 func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error) {
 	seen := make(map[string]bool)
 	var opts []ModelOption
+	unlisted := make(map[string]bool) // ids neither price catalog knows: the flex probe's candidates
 
 	// Pricing + flex-tier eligibility come entirely from the AWS Price List API — no
 	// hardcoded model data. Non-fatal on error (e.g. missing pricing:GetProducts IAM
@@ -2035,6 +2036,7 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 		if inCost == CostUnknown {
 			inCost, outCost, _ = cat.marketplace.prices(aws.ToString(m.ModelName), "")
 		}
+		unlisted[id] = inCost == CostUnknown
 		opts = append(opts, ModelOption{
 			ID:                  id,
 			Label:               label,
@@ -2103,6 +2105,7 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 		if inCost == CostUnknown {
 			inCost, outCost, _ = cat.marketplace.prices(nameOf(base), profileRegion(id))
 		}
+		unlisted[id] = inCost == CostUnknown
 		opts = append(opts, ModelOption{
 			ID:                  id,
 			Label:               label,
@@ -2115,7 +2118,7 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 		})
 	}
 
-	c.markProbedFlex(ctx, opts)
+	c.markProbedFlex(ctx, opts, unlisted)
 	fillFlexPrices(opts)
 
 	// Sort cheapest input cost first; unpriced (CostUnknown) sinks to the bottom,
@@ -2154,14 +2157,15 @@ func (c *Client) probeFlex(ctx context.Context, modelID string) bool {
 	return errors.As(err, &invalid) && !strings.Contains(invalid.ErrorMessage(), "service tier is not supported")
 }
 
-// markProbedFlex probes every option the Price List didn't mark flex-capable.
-func (c *Client) markProbedFlex(ctx context.Context, opts []ModelOption) {
+// markProbedFlex probes the options whose id is in unlisted. A model the Price List does
+// price has its tiers listed there too, so only brand-new or unlisted models need asking.
+func (c *Client) markProbedFlex(ctx context.Context, opts []ModelOption, unlisted map[string]bool) {
 	ctx, cancel := context.WithTimeout(ctx, flexProbeBudget)
 	defer cancel()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, flexProbeConcurrency)
 	for i := range opts {
-		if opts[i].Flex {
+		if opts[i].Flex || !unlisted[opts[i].ID] {
 			continue
 		}
 		sem <- struct{}{}

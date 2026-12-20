@@ -944,23 +944,68 @@ func dbPromptToView(p db.Prompt, accountMap map[int64]string) promptView {
 // Settings
 // ============================================================
 
-const modelCacheTTL = time.Hour
+const modelCacheTTL = 24 * time.Hour
 
-// cachedModels returns the Bedrock model list, refreshing at most once per hour.
+// modelCacheStore persists the model list, so containers share one refresh a day.
+type modelCacheStore interface {
+	GetModelCache(ctx context.Context) (string, time.Time, error)
+	PutModelCache(ctx context.Context, val string, fetchedAt time.Time) error
+}
+
+// cachedModels returns the Bedrock model list, refreshing at most once a day.
 func (s *server) cachedModels(ctx context.Context) []llm.ModelOption {
 	s.modelsMu.Lock()
 	defer s.modelsMu.Unlock()
-	if time.Since(s.modelsFetchedAt) < modelCacheTTL && len(s.modelsCache) > 0 {
-		return s.modelsCache
+	s.modelsCache, s.modelsFetchedAt = refreshModels(ctx, s.store, s.llm.ListAvailableModels,
+		s.modelsCache, s.modelsFetchedAt)
+	return s.modelsCache
+}
+
+// refreshModels returns the freshest model list available: the in-memory copy, else the
+// stored one, else a new fetch. A failed fetch keeps the newest stale copy, and a failed
+// cache read or write is only logged.
+func refreshModels(ctx context.Context, store modelCacheStore,
+	fetch func(context.Context) ([]llm.ModelOption, error),
+	mem []llm.ModelOption, memAt time.Time,
+) ([]llm.ModelOption, time.Time) {
+	fresh := func(models []llm.ModelOption, at time.Time) bool {
+		return len(models) > 0 && time.Since(at) < modelCacheTTL
 	}
-	models, err := s.llm.ListAvailableModels(ctx)
+	if fresh(mem, memAt) {
+		return mem, memAt
+	}
+
+	val, at, err := store.GetModelCache(ctx)
+	if err != nil {
+		slog.Warn("read model cache", "err", err)
+	} else if val != "" && at.After(memAt) {
+		var stored []llm.ModelOption
+		if err := json.Unmarshal([]byte(val), &stored); err != nil {
+			slog.Warn("decode model cache", "err", err)
+		} else {
+			mem, memAt = stored, at
+		}
+	}
+	if fresh(mem, memAt) {
+		return mem, memAt
+	}
+
+	models, err := fetch(ctx)
 	if err != nil {
 		slog.Warn("list bedrock models", "err", err)
-		return s.modelsCache // return stale on error
+		return mem, memAt // return stale on error
 	}
-	s.modelsCache = models
-	s.modelsFetchedAt = time.Now()
-	return models
+	now := time.Now()
+	if len(models) > 0 {
+		b, err := json.Marshal(models)
+		if err == nil {
+			err = store.PutModelCache(ctx, string(b), now)
+		}
+		if err != nil {
+			slog.Warn("write model cache", "err", err)
+		}
+	}
+	return models, now
 }
 
 // modelAllowedForTier mirrors the tier policy rendered into the per-tier <select>s in
