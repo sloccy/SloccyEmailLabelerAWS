@@ -267,7 +267,7 @@ type ModelOption struct {
 	// ProfileRegion is the cross-region inference-profile geography ("us", "global", "eu",
 	// "apac", "us-gov"), or "" for a bare/single-datacenter foundation-model id.
 	ProfileRegion string
-	Flex          bool // true when the AWS Price List API reports a flex-tier SKU
+	Flex          bool // true when the Price List has a flex-tier SKU or a runtime probe accepts the tier
 }
 
 // converseAPI is the subset of *bedrockruntime.Client used for chat calls. Narrowing to
@@ -1955,7 +1955,7 @@ func profileRegion(id string) string {
 // "us.", "global.", "eu.", "apac.", "us-gov.", or whatever AWS adds next; see
 // ModelOption.ProfileRegion). Image, embedding, and other non-text models (e.g.
 // stability.*, *embed*) are excluded. ModelOption.Flex marks flex-tier eligibility per the
-// AWS Price List API. Callers decide their own geo policy from ProfileRegion/Flex — e.g.
+// AWS Price List API, or failing that a runtime probe (see probeFlex). Callers decide their own geo policy from ProfileRegion/Flex — e.g.
 // the Settings UI restricts Standard to "" (bare/single-datacenter)/"us"/"global" but lets
 // Flex use any geography, since flex-eligible families currently have no "us." profile at
 // all (see dynamic-sources-only project memory). Sorted cheapest input cost first, unpriced
@@ -2115,12 +2115,78 @@ func (c *Client) ListAvailableModels(ctx context.Context) ([]ModelOption, error)
 		})
 	}
 
+	c.markProbedFlex(ctx, opts)
+	fillFlexPrices(opts)
+
 	// Sort cheapest input cost first; unpriced (CostUnknown) sinks to the bottom,
 	// tie-broken by label for a stable order.
 	sort.Slice(opts, func(i, j int) bool {
 		return costLess(opts[i], opts[j], func(m ModelOption) float64 { return m.InputCostPer1M })
 	})
 	return opts, nil
+}
+
+const (
+	// flexPriceRatio is AWS's published rule that the flex tier costs 50% of standard
+	// (https://aws.amazon.com/bedrock/pricing/). Used only when the Price List has no flex price.
+	flexPriceRatio = 0.5
+
+	flexProbeConcurrency = 16
+	flexProbeTimeout     = 5 * time.Second
+	// flexProbeBudget caps the whole probe pass, so the settings page stays inside the web
+	// Lambda's 30s timeout.
+	flexProbeBudget = 8 * time.Second
+)
+
+// probeFlex asks Bedrock itself whether modelID accepts the flex tier, for models the Price
+// List doesn't cover yet. The request has no messages, so Bedrock always rejects it and
+// nothing is billed; it checks the service tier before the body, so which rejection comes back
+// answers the question. Anything other than a validation error about the body is "no".
+func (c *Client) probeFlex(ctx context.Context, modelID string) bool {
+	ctx, cancel := context.WithTimeout(ctx, flexProbeTimeout)
+	defer cancel()
+	_, err := c.br.Converse(ctx, &bedrockruntime.ConverseInput{
+		ModelId:     aws.String(modelID),
+		Messages:    []types.Message{}, // non-nil: the SDK rejects nil before sending
+		ServiceTier: serviceTierFor(TierFlex),
+	})
+	var invalid *types.ValidationException
+	return errors.As(err, &invalid) && !strings.Contains(invalid.ErrorMessage(), "service tier is not supported")
+}
+
+// markProbedFlex probes every option the Price List didn't mark flex-capable.
+func (c *Client) markProbedFlex(ctx context.Context, opts []ModelOption) {
+	ctx, cancel := context.WithTimeout(ctx, flexProbeBudget)
+	defer cancel()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, flexProbeConcurrency)
+	for i := range opts {
+		if opts[i].Flex {
+			continue
+		}
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			opts[i].Flex = c.probeFlex(ctx, opts[i].ID)
+		})
+	}
+	wg.Wait()
+}
+
+// fillFlexPrices derives missing flex prices from known standard ones.
+func fillFlexPrices(opts []ModelOption) {
+	for i := range opts {
+		m := &opts[i]
+		if !m.Flex {
+			continue
+		}
+		if m.FlexCostPer1M == CostUnknown && m.InputCostPer1M != CostUnknown {
+			m.FlexCostPer1M = m.InputCostPer1M * flexPriceRatio
+		}
+		if m.FlexOutputCostPer1M == CostUnknown && m.OutputCostPer1M != CostUnknown {
+			m.FlexOutputCostPer1M = m.OutputCostPer1M * flexPriceRatio
+		}
+	}
 }
 
 // costLess orders two models by cost ascending; unpriced (CostUnknown) sinks to the bottom,
